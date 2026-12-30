@@ -1,0 +1,822 @@
+// Owning module is noted above each group. tests/unit/boundaries.test.ts enforces that only the owner writes.
+generator client {
+  provider      = "prisma-client-js"
+  binaryTargets = ["native", "debian-openssl-3.0.x", "linux-arm64-openssl-3.0.x"]
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum DeploymentState {
+  QUEUED
+  PREPARING
+  CLONING
+  DETECTING
+  BUILDING
+  PUSHING
+  SCHEDULING
+  STARTING
+  HEALTH_CHECKING
+  ACTIVE
+  FAILED
+  CANCELLED
+  STOPPED
+  ROLLING_BACK
+}
+
+enum Trigger {
+  MANUAL
+  PUSH
+  PULL_REQUEST
+  REDEPLOY
+  ROLLBACK
+}
+
+enum Strategy {
+  RECREATE
+  ROLLING
+  BLUE_GREEN
+}
+
+enum BuildStatus {
+  QUEUED
+  RUNNING
+  SUCCEEDED
+  FAILED
+  CANCELLED
+}
+
+enum TaskStatus {
+  PENDING
+  LEASED
+  SUCCEEDED
+  FAILED
+  CANCELLED
+}
+
+enum ContainerStatus {
+  PENDING
+  STARTING
+  RUNNING
+  CRASHED
+  STOPPING
+  STOPPED
+}
+
+enum ServerStatus {
+  ONLINE
+  OFFLINE
+  REMOVED
+}
+
+enum ResourceStatus {
+  CREATING
+  RUNNING
+  STOPPED
+  FAILED
+  DELETING
+}
+
+enum LogKind {
+  BUILD
+  DEPLOY
+  RUNTIME
+}
+
+// ---- identity
+model User {
+  id              String               @id @default(uuid()) @db.Uuid
+  email           String               @unique
+  name            String
+  passwordHash    String?
+  emailVerifiedAt DateTime?            @db.Timestamptz(3)
+  isPlatformAdmin Boolean              @default(false)
+  githubId        String?              @unique
+  githubLogin     String?
+  createdAt       DateTime             @default(now()) @db.Timestamptz(3)
+  updatedAt       DateTime             @updatedAt @db.Timestamptz(3)
+  deletedAt       DateTime?            @db.Timestamptz(3)
+  sessions        Session[]
+  authTokens      AuthToken[]
+  memberships     OrganizationMember[]
+  apiTokens       ApiToken[]
+  notifications   Notification[]
+}
+
+model Session {
+  id           String    @id @default(uuid()) @db.Uuid
+  userId       String    @db.Uuid
+  user         User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  refreshHash  String    @unique
+  previousHash String?   @unique
+  rotatedAt    DateTime  @default(now()) @db.Timestamptz(3)
+  userAgent    String    @default("")
+  ip           String    @default("")
+  createdAt    DateTime  @default(now()) @db.Timestamptz(3)
+  expiresAt    DateTime  @db.Timestamptz(3)
+  revokedAt    DateTime? @db.Timestamptz(3)
+
+  @@index([userId])
+}
+
+model AuthToken {
+  id        String    @id @default(uuid()) @db.Uuid
+  userId    String    @db.Uuid
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  purpose   String
+  tokenHash String    @unique
+  expiresAt DateTime  @db.Timestamptz(3)
+  usedAt    DateTime? @db.Timestamptz(3)
+  createdAt DateTime  @default(now()) @db.Timestamptz(3)
+
+  @@index([userId, purpose])
+}
+
+model ApiToken {
+  id             String       @id @default(uuid()) @db.Uuid
+  userId         String       @db.Uuid
+  user           User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  organizationId String       @db.Uuid
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  name           String
+  prefix         String
+  tokenHash      String       @unique
+  expiresAt      DateTime     @db.Timestamptz(3)
+  lastUsedAt     DateTime?    @db.Timestamptz(3)
+  revokedAt      DateTime?    @db.Timestamptz(3)
+  createdAt      DateTime     @default(now()) @db.Timestamptz(3)
+
+  @@index([userId])
+}
+
+// ---- organizations
+model Organization {
+  id           String                 @id @default(uuid()) @db.Uuid
+  name         String
+  slug         String                 @unique
+  createdAt    DateTime               @default(now()) @db.Timestamptz(3)
+  updatedAt    DateTime               @updatedAt @db.Timestamptz(3)
+  deletedAt    DateTime?              @db.Timestamptz(3)
+  members      OrganizationMember[]
+  roles        Role[]
+  invitations  Invitation[]
+  projects     Project[]
+  apiTokens    ApiToken[]
+  connections  RepositoryConnection[]
+  repositories Repository[]
+  subscription Subscription?
+  usage        UsageRecord[]
+  invoices     Invoice[]
+  channels     NotificationChannel[]
+}
+
+model Role {
+  id             String               @id @default(uuid()) @db.Uuid
+  organizationId String               @db.Uuid
+  organization   Organization         @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  name           String
+  isSystem       Boolean              @default(false)
+  permissions    String[]
+  createdAt      DateTime             @default(now()) @db.Timestamptz(3)
+  members        OrganizationMember[]
+  invitations    Invitation[]
+
+  @@unique([organizationId, name])
+}
+
+model OrganizationMember {
+  organizationId String       @db.Uuid
+  userId         String       @db.Uuid
+  roleId         String       @db.Uuid
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  user           User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  role           Role         @relation(fields: [roleId], references: [id], onDelete: Restrict)
+  createdAt      DateTime     @default(now()) @db.Timestamptz(3)
+
+  @@id([organizationId, userId])
+  @@index([userId])
+}
+
+model Invitation {
+  id             String       @id @default(uuid()) @db.Uuid
+  organizationId String       @db.Uuid
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  email          String
+  roleId         String       @db.Uuid
+  role           Role         @relation(fields: [roleId], references: [id], onDelete: Cascade)
+  tokenHash      String       @unique
+  expiresAt      DateTime     @db.Timestamptz(3)
+  acceptedAt     DateTime?    @db.Timestamptz(3)
+  createdAt      DateTime     @default(now()) @db.Timestamptz(3)
+
+  @@unique([organizationId, email])
+}
+
+// ---- projects
+model Project {
+  id             String             @id @default(uuid()) @db.Uuid
+  organizationId String             @db.Uuid
+  organization   Organization       @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  name           String
+  slug           String
+  description    String             @default("")
+  createdAt      DateTime           @default(now()) @db.Timestamptz(3)
+  updatedAt      DateTime           @updatedAt @db.Timestamptz(3)
+  deletedAt      DateTime?          @db.Timestamptz(3)
+  environments   Environment[]
+  services       Service[]
+  variables      Variable[]
+  databases      DatabaseInstance[]
+  volumes        Volume[]
+
+  @@unique([organizationId, slug])
+}
+
+model Environment {
+  id           String             @id @default(uuid()) @db.Uuid
+  projectId    String             @db.Uuid
+  project      Project            @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  name         String
+  slug         String
+  isProduction Boolean            @default(false)
+  previewPr    Int?
+  createdAt    DateTime           @default(now()) @db.Timestamptz(3)
+  targets      ServiceTarget[]
+  deployments  Deployment[]
+  domains      Domain[]
+  variables    Variable[]
+  databases    DatabaseInstance[]
+  volumes      Volume[]
+
+  @@unique([projectId, slug])
+}
+
+model Service {
+  id             String          @id @default(uuid()) @db.Uuid
+  projectId      String          @db.Uuid
+  project        Project         @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  repositoryId   String?         @db.Uuid
+  repository     Repository?     @relation(fields: [repositoryId], references: [id], onDelete: SetNull)
+  name           String
+  slug           String
+  repositoryUrl  String
+  repositoryName String
+  branch         String
+  rootDirectory  String          @default("")
+  build          Json
+  healthCheck    Json
+  strategy       Strategy        @default(BLUE_GREEN)
+  replicas       Int             @default(1)
+  cpu            Float           @default(0.5)
+  memoryMb       Int             @default(512)
+  autoDeploy     Boolean         @default(true)
+  previews       Boolean         @default(false)
+  isPublic       Boolean         @default(true)
+  createdAt      DateTime        @default(now()) @db.Timestamptz(3)
+  updatedAt      DateTime        @updatedAt @db.Timestamptz(3)
+  deletedAt      DateTime?       @db.Timestamptz(3)
+  targets        ServiceTarget[]
+  deployments    Deployment[]
+  domains        Domain[]
+  variables      Variable[]
+  volumes        Volume[]
+
+  @@unique([projectId, slug])
+  @@index([repositoryName, branch])
+}
+
+// ---- repositories
+model RepositoryConnection {
+  id             String       @id @default(uuid()) @db.Uuid
+  organizationId String       @db.Uuid
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  installationId String
+  accountLogin   String
+  suspendedAt    DateTime?    @db.Timestamptz(3)
+  createdAt      DateTime     @default(now()) @db.Timestamptz(3)
+  repositories   Repository[]
+
+  @@unique([organizationId, installationId])
+  @@index([installationId])
+}
+
+model Repository {
+  id             String               @id @default(uuid()) @db.Uuid
+  organizationId String               @db.Uuid
+  organization   Organization         @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  connectionId   String               @db.Uuid
+  connection     RepositoryConnection @relation(fields: [connectionId], references: [id], onDelete: Cascade)
+  fullName       String
+  cloneUrl       String
+  defaultBranch  String
+  isPrivate      Boolean
+  createdAt      DateTime             @default(now()) @db.Timestamptz(3)
+  services       Service[]
+
+  @@unique([organizationId, fullName])
+}
+
+model WebhookDelivery {
+  id         String   @id
+  event      String
+  action     String?
+  repository String?
+  result     String   @default("received")
+  receivedAt DateTime @default(now()) @db.Timestamptz(3)
+
+  @@index([receivedAt])
+}
+
+model RepositoryAnalysis {
+  id             String     @id @default(uuid()) @db.Uuid
+  organizationId String     @db.Uuid
+  repositoryUrl  String
+  branch         String
+  status         TaskStatus @default(PENDING)
+  report         Json?
+  branches       String[]
+  commitSha      String?
+  error          String?
+  createdAt      DateTime   @default(now()) @db.Timestamptz(3)
+
+  @@index([createdAt])
+}
+
+// ---- deployments
+model ServiceTarget {
+  serviceId          String      @db.Uuid
+  environmentId      String      @db.Uuid
+  service            Service     @relation(fields: [serviceId], references: [id], onDelete: Cascade)
+  environment        Environment @relation(fields: [environmentId], references: [id], onDelete: Cascade)
+  activeDeploymentId String?     @unique @db.Uuid
+  updatedAt          DateTime    @updatedAt @db.Timestamptz(3)
+
+  @@id([serviceId, environmentId])
+}
+
+model Deployment {
+  id                 String            @id @default(uuid()) @db.Uuid
+  organizationId     String            @db.Uuid
+  projectId          String            @db.Uuid
+  serviceId          String            @db.Uuid
+  service            Service           @relation(fields: [serviceId], references: [id], onDelete: Cascade)
+  environmentId      String            @db.Uuid
+  environment        Environment       @relation(fields: [environmentId], references: [id], onDelete: Cascade)
+  buildId            String?           @db.Uuid
+  build              Build?            @relation(fields: [buildId], references: [id], onDelete: SetNull)
+  number             Int
+  state              DeploymentState   @default(QUEUED)
+  trigger            Trigger
+  strategy           Strategy
+  branch             String
+  commitSha          String?
+  commitMessage      String?
+  commitAuthor       String?
+  config             Json
+  envSnapshot        String?
+  failureReason      String?
+  sourceDeploymentId String?           @db.Uuid
+  createdById        String?           @db.Uuid
+  idempotencyKey     String?
+  correlationId      String            @db.Uuid
+  deadlineAt         DateTime          @db.Timestamptz(3)
+  createdAt          DateTime          @default(now()) @db.Timestamptz(3)
+  startedAt          DateTime?         @db.Timestamptz(3)
+  finishedAt         DateTime?         @db.Timestamptz(3)
+  events             DeploymentEvent[]
+  containers         Container[]
+
+  @@unique([serviceId, number])
+  @@unique([serviceId, idempotencyKey])
+  @@index([organizationId, createdAt])
+  @@index([serviceId, environmentId, createdAt])
+  @@index([state])
+}
+
+model DeploymentEvent {
+  id           String           @id @default(uuid()) @db.Uuid
+  deploymentId String           @db.Uuid
+  deployment   Deployment       @relation(fields: [deploymentId], references: [id], onDelete: Cascade)
+  fromState    DeploymentState?
+  toState      DeploymentState
+  message      String?
+  createdAt    DateTime         @default(now()) @db.Timestamptz(3)
+
+  @@index([deploymentId, createdAt])
+}
+
+model Build {
+  id             String       @id @default(uuid()) @db.Uuid
+  organizationId String       @db.Uuid
+  serviceId      String       @db.Uuid
+  status         BuildStatus  @default(QUEUED)
+  serverId       String?      @db.Uuid
+  imageTag       String
+  imageBytes     BigInt?
+  imageRemovedAt DateTime?    @db.Timestamptz(3)
+  plan           Json?
+  report         Json?
+  error          String?
+  attempts       Int          @default(0)
+  createdAt      DateTime     @default(now()) @db.Timestamptz(3)
+  startedAt      DateTime?    @db.Timestamptz(3)
+  finishedAt     DateTime?    @db.Timestamptz(3)
+  deployments    Deployment[]
+
+  @@index([serviceId, createdAt])
+  @@index([organizationId, createdAt])
+}
+
+model Container {
+  id           String            @id @default(uuid()) @db.Uuid
+  deploymentId String            @db.Uuid
+  deployment   Deployment        @relation(fields: [deploymentId], references: [id], onDelete: Cascade)
+  serverId     String            @db.Uuid
+  server       Server            @relation(fields: [serverId], references: [id], onDelete: Restrict)
+  replica      Int
+  name         String            @unique
+  dockerId     String?
+  hostPort     Int?
+  status       ContainerStatus   @default(PENDING)
+  inRotation   Boolean           @default(false)
+  restartCount Int               @default(0)
+  lastError    String?
+  createdAt    DateTime          @default(now()) @db.Timestamptz(3)
+  startedAt    DateTime?         @db.Timestamptz(3)
+  stoppedAt    DateTime?         @db.Timestamptz(3)
+  metrics      ContainerMetric[]
+
+  @@unique([deploymentId, replica])
+  @@index([serverId, status])
+  @@index([inRotation])
+}
+
+// ---- infrastructure
+model Server {
+  id               String             @id @default(uuid()) @db.Uuid
+  name             String
+  secretHash       String
+  roles            String[]
+  status           ServerStatus       @default(ONLINE)
+  draining         Boolean            @default(false)
+  advertiseAddress String
+  version          String
+  cpus             Float
+  memoryMb         Int
+  diskMb           Int
+  capabilities     Json
+  usage            Json?
+  lastHeartbeatAt  DateTime           @default(now()) @db.Timestamptz(3)
+  createdAt        DateTime           @default(now()) @db.Timestamptz(3)
+  containers       Container[]
+  metrics          ServerMetric[]
+  databases        DatabaseInstance[]
+  volumes          Volume[]
+
+  @@index([status])
+}
+
+model ServerToken {
+  id        String    @id @default(uuid()) @db.Uuid
+  name      String
+  tokenHash String    @unique
+  roles     String[]
+  expiresAt DateTime  @db.Timestamptz(3)
+  usedAt    DateTime? @db.Timestamptz(3)
+  createdAt DateTime  @default(now()) @db.Timestamptz(3)
+}
+
+model AgentTask {
+  id              String     @id @default(uuid()) @db.Uuid
+  kind            String
+  role            String
+  serverId        String?    @db.Uuid
+  leasedBy        String?    @db.Uuid
+  status          TaskStatus @default(PENDING)
+  payload         Json
+  result          Json?
+  error           String?
+  subjectId       String     @db.Uuid
+  organizationId  String?    @db.Uuid
+  idempotencyKey  String     @unique
+  attempts        Int        @default(0)
+  maxAttempts     Int        @default(1)
+  availableAt     DateTime   @default(now()) @db.Timestamptz(3)
+  leaseUntil      DateTime?  @db.Timestamptz(3)
+  cancelRequested Boolean    @default(false)
+  handledAt       DateTime?  @db.Timestamptz(3)
+  createdAt       DateTime   @default(now()) @db.Timestamptz(3)
+  finishedAt      DateTime?  @db.Timestamptz(3)
+
+  @@index([status, role, availableAt])
+  @@index([subjectId])
+  @@index([finishedAt])
+}
+
+// ---- networking
+model Domain {
+  id                String       @id @default(uuid()) @db.Uuid
+  organizationId    String       @db.Uuid
+  serviceId         String       @db.Uuid
+  service           Service      @relation(fields: [serviceId], references: [id], onDelete: Cascade)
+  environmentId     String       @db.Uuid
+  environment       Environment  @relation(fields: [environmentId], references: [id], onDelete: Cascade)
+  hostname          String
+  isPlatform        Boolean      @default(false)
+  verificationToken String
+  verifiedAt        DateTime?    @db.Timestamptz(3)
+  lastCheckedAt     DateTime?    @db.Timestamptz(3)
+  lastError         String?
+  createdAt         DateTime     @default(now()) @db.Timestamptz(3)
+  certificate       Certificate?
+
+  @@unique([hostname, serviceId])
+  @@index([serviceId, environmentId])
+}
+
+model Certificate {
+  domainId  String    @id @db.Uuid
+  domain    Domain    @relation(fields: [domainId], references: [id], onDelete: Cascade)
+  status    String    @default("PENDING")
+  issuer    String?
+  notBefore DateTime? @db.Timestamptz(3)
+  notAfter  DateTime? @db.Timestamptz(3)
+  lastError String?
+  checkedAt DateTime? @db.Timestamptz(3)
+}
+
+// ---- variables
+model Variable {
+  id            String            @id @default(uuid()) @db.Uuid
+  projectId     String            @db.Uuid
+  project       Project           @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  serviceId     String?           @db.Uuid
+  service       Service?          @relation(fields: [serviceId], references: [id], onDelete: Cascade)
+  environmentId String?           @db.Uuid
+  environment   Environment?      @relation(fields: [environmentId], references: [id], onDelete: Cascade)
+  scope         String
+  key           String
+  isSecret      Boolean           @default(true)
+  version       Int               @default(1)
+  createdAt     DateTime          @default(now()) @db.Timestamptz(3)
+  updatedAt     DateTime          @updatedAt @db.Timestamptz(3)
+  versions      VariableVersion[]
+
+  @@unique([scope, key])
+  @@index([projectId])
+}
+
+model VariableVersion {
+  variableId  String   @db.Uuid
+  variable    Variable @relation(fields: [variableId], references: [id], onDelete: Cascade)
+  version     Int
+  ciphertext  String
+  createdById String?  @db.Uuid
+  createdAt   DateTime @default(now()) @db.Timestamptz(3)
+
+  @@id([variableId, version])
+}
+
+// ---- data
+model DatabaseInstance {
+  id             String         @id @default(uuid()) @db.Uuid
+  organizationId String         @db.Uuid
+  projectId      String         @db.Uuid
+  project        Project        @relation(fields: [projectId], references: [id], onDelete: Restrict)
+  environmentId  String         @db.Uuid
+  environment    Environment    @relation(fields: [environmentId], references: [id], onDelete: Restrict)
+  serverId       String         @db.Uuid
+  server         Server         @relation(fields: [serverId], references: [id], onDelete: Restrict)
+  name           String
+  engine         String
+  version        String
+  status         ResourceStatus @default(CREATING)
+  containerName  String         @unique
+  volumeName     String
+  alias          String
+  credentials    String
+  cpu            Float
+  memoryMb       Int
+  error          String?
+  createdAt      DateTime       @default(now()) @db.Timestamptz(3)
+  updatedAt      DateTime       @updatedAt @db.Timestamptz(3)
+  backups        Backup[]
+
+  @@unique([environmentId, alias])
+  @@index([organizationId])
+}
+
+model Volume {
+  id             String      @id @default(uuid()) @db.Uuid
+  organizationId String      @db.Uuid
+  projectId      String      @db.Uuid
+  project        Project     @relation(fields: [projectId], references: [id], onDelete: Restrict)
+  environmentId  String      @db.Uuid
+  environment    Environment @relation(fields: [environmentId], references: [id], onDelete: Restrict)
+  serviceId      String?     @db.Uuid
+  service        Service?    @relation(fields: [serviceId], references: [id], onDelete: SetNull)
+  serverId       String      @db.Uuid
+  server         Server      @relation(fields: [serverId], references: [id], onDelete: Restrict)
+  name           String
+  dockerName     String      @unique
+  mountPath      String?
+  sizeMb         Int
+  createdAt      DateTime    @default(now()) @db.Timestamptz(3)
+  backups        Backup[]
+
+  @@unique([environmentId, name])
+  @@index([serviceId])
+}
+
+model Backup {
+  id             String            @id @default(uuid()) @db.Uuid
+  organizationId String            @db.Uuid
+  databaseId     String?           @db.Uuid
+  database       DatabaseInstance? @relation(fields: [databaseId], references: [id], onDelete: Cascade)
+  volumeId       String?           @db.Uuid
+  volume         Volume?           @relation(fields: [volumeId], references: [id], onDelete: Cascade)
+  status         TaskStatus        @default(PENDING)
+  objectKey      String?
+  sizeBytes      BigInt?
+  sha256         String?
+  error          String?
+  restoreStatus  TaskStatus?
+  restoreError   String?
+  createdAt      DateTime          @default(now()) @db.Timestamptz(3)
+  finishedAt     DateTime?         @db.Timestamptz(3)
+
+  @@index([databaseId])
+  @@index([volumeId])
+}
+
+// ---- observability
+model LogEntry {
+  id           BigInt   @id @default(autoincrement())
+  kind         LogKind
+  serviceId    String   @db.Uuid
+  deploymentId String   @db.Uuid
+  containerId  String?  @db.Uuid
+  stream       String
+  message      String
+  ts           DateTime @db.Timestamptz(3)
+
+  @@index([deploymentId, kind, id])
+  @@index([serviceId, id])
+  @@index([ts])
+}
+
+model ServerMetric {
+  serverId     String   @db.Uuid
+  server       Server   @relation(fields: [serverId], references: [id], onDelete: Cascade)
+  ts           DateTime @default(now()) @db.Timestamptz(3)
+  cpuPercent   Float
+  memoryUsedMb Float
+  diskUsedMb   Float
+
+  @@id([serverId, ts])
+  @@index([ts])
+}
+
+model ContainerMetric {
+  containerId    String    @db.Uuid
+  container      Container @relation(fields: [containerId], references: [id], onDelete: Cascade)
+  ts             DateTime  @default(now()) @db.Timestamptz(3)
+  serviceId      String    @db.Uuid
+  cpuPercent     Float
+  memoryBytes    BigInt
+  networkRxBytes BigInt
+  networkTxBytes BigInt
+  diskReadBytes  BigInt
+  diskWriteBytes BigInt
+
+  @@id([containerId, ts])
+  @@index([serviceId, ts])
+  @@index([ts])
+}
+
+model AlertRule {
+  id             String    @id @default(uuid()) @db.Uuid
+  organizationId String    @db.Uuid
+  serviceId      String    @db.Uuid
+  metric         String
+  threshold      Float
+  minutes        Int
+  firingSince    DateTime? @db.Timestamptz(3)
+  createdAt      DateTime  @default(now()) @db.Timestamptz(3)
+
+  @@index([serviceId])
+}
+
+// ---- notifications
+model Notification {
+  id             String    @id @default(uuid()) @db.Uuid
+  userId         String    @db.Uuid
+  user           User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  organizationId String?   @db.Uuid
+  type           String
+  title          String
+  body           String
+  link           String?
+  readAt         DateTime? @db.Timestamptz(3)
+  createdAt      DateTime  @default(now()) @db.Timestamptz(3)
+
+  @@index([userId, createdAt])
+}
+
+model NotificationChannel {
+  id             String       @id @default(uuid()) @db.Uuid
+  organizationId String       @db.Uuid
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  kind           String
+  target         String
+  events         String[]
+  lastError      String?
+  createdAt      DateTime     @default(now()) @db.Timestamptz(3)
+}
+
+// ---- billing
+model Subscription {
+  organizationId String       @id @db.Uuid
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  planId         String       @default("free")
+  status         String       @default("ACTIVE")
+  provider       String?
+  providerRef    String?
+  updatedAt      DateTime     @updatedAt @db.Timestamptz(3)
+}
+
+model UsageRecord {
+  organizationId String       @db.Uuid
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  metric         String
+  period         DateTime     @db.Timestamptz(3)
+  quantity       Float
+
+  @@id([organizationId, metric, period])
+}
+
+model Invoice {
+  id             String       @id @default(uuid()) @db.Uuid
+  organizationId String       @db.Uuid
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  provider       String
+  providerRef    String       @unique
+  status         String
+  amountCents    Int
+  currency       String
+  url            String?
+  issuedAt       DateTime     @db.Timestamptz(3)
+}
+
+// ---- audit
+model AuditLog {
+  id             String   @id @default(uuid()) @db.Uuid
+  organizationId String?  @db.Uuid
+  actorId        String?  @db.Uuid
+  actorEmail     String?
+  action         String
+  targetType     String
+  targetId       String?
+  metadata       Json     @default("{}")
+  ip             String?
+  correlationId  String?
+  createdAt      DateTime @default(now()) @db.Timestamptz(3)
+
+  @@index([organizationId, createdAt])
+}
+
+// ---- events
+model OutboxEvent {
+  seq           BigInt    @id @default(autoincrement())
+  id            String    @unique @default(uuid()) @db.Uuid
+  type          String
+  version       Int
+  correlationId String
+  payload       Json
+  occurredAt    DateTime  @default(now()) @db.Timestamptz(3)
+  publishedAt   DateTime? @db.Timestamptz(3)
+
+  @@index([publishedAt, seq])
+}
+
+model ProcessedEvent {
+  consumer    String
+  eventId     String   @db.Uuid
+  processedAt DateTime @default(now()) @db.Timestamptz(3)
+
+  @@id([consumer, eventId])
+  @@index([processedAt])
+}
+
+model DeadLetterEvent {
+  id         String    @id @default(uuid()) @db.Uuid
+  consumer   String
+  eventId    String    @db.Uuid
+  error      String
+  createdAt  DateTime  @default(now()) @db.Timestamptz(3)
+  replayedAt DateTime? @db.Timestamptz(3)
+
+  @@unique([consumer, eventId])
+}

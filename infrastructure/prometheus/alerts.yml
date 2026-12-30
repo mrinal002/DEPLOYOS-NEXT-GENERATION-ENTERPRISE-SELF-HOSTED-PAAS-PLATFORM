@@ -1,0 +1,33 @@
+# Shown in Prometheus and Grafana. Add an Alertmanager or a Grafana contact point to have them sent.
+groups:
+  - name: deployos
+    rules:
+      - alert: ControlPlaneDown
+        expr: up{job="deployos"} == 0
+        for: 2m
+        labels: { severity: critical }
+        annotations: { summary: 'The control plane does not answer' }
+      - alert: ServerOffline
+        expr: deployos_servers{status="OFFLINE"} > 0
+        for: 2m
+        labels: { severity: critical }
+        annotations: { summary: '{{ $value }} execution servers are offline' }
+      - alert: BuildQueueStuck
+        expr: deployos_agent_tasks{role="build",status="PENDING"} > 0
+        for: 20m
+        labels: { severity: warning }
+        annotations: { summary: 'Builds have waited for more than 20 minutes' }
+      - alert: EventsNotPublished
+        expr: deployos_outbox_pending > 100
+        for: 5m
+        labels: { severity: warning }
+        annotations: { summary: 'Events are not reaching Redis' }
+      - alert: BackgroundErrors
+        expr: increase(deployos_background_errors_total[10m]) > 10
+        labels: { severity: warning }
+        annotations: { summary: 'The {{ $labels.job }} job keeps failing' }
+      - alert: DiskAlmostFull
+        expr: node_filesystem_avail_bytes{mountpoint="/"} / node_filesystem_size_bytes{mountpoint="/"} < 0.1
+        for: 5m
+        labels: { severity: critical }
+        annotations: { summary: 'Less than 10% of the disk is free' }

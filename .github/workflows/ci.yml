@@ -1,0 +1,81 @@
+name: CI
+on: { push: { branches: [main] }, pull_request: {}, workflow_call: {} }
+permissions: { contents: read }
+concurrency: { group: 'ci-${{ github.workflow }}-${{ github.ref }}', cancel-in-progress: true }
+jobs:
+  checks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22, cache: pnpm }
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm run build
+      - run: pnpm run lint
+      - run: pnpm run typecheck
+      - run: pnpm exec tsc -p tests --noEmit
+      - run: pnpm run test
+      - run: shellcheck -S warning scripts/*.sh
+      - run: DEPLOYOS_ETC=$PWD/.tmp POSTGRES_PASSWORD=x REDIS_PASSWORD=x S3_ACCESS_KEY=x S3_SECRET_KEY=x GRAFANA_PASSWORD=x DEPLOYOS_IMAGE_PREFIX=x DEPLOYOS_VERSION=x sh -c 'mkdir -p .tmp && touch .tmp/deployos.env && docker compose --profile monitoring config -q'
+
+  # The real thing: Docker builds the images and runs the containers.
+  system:
+    strategy:
+      { fail-fast: false, matrix: { suite: [integration, lifecycle, strategies, failures, github, data, stacks] } }
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:17.12-alpine
+        env: { POSTGRES_USER: deployos, POSTGRES_PASSWORD: test }
+        ports: ['55432:5432']
+        options: --health-cmd "pg_isready -U deployos" --health-interval 3s --health-retries 20
+      redis: { image: 'redis:8.8.6-alpine', ports: ['56379:6379'] }
+    env:
+      {
+        TEST_DATABASE_URL: 'postgresql://deployos:test@127.0.0.1:55432/postgres',
+        TEST_REDIS_URL: 'redis://127.0.0.1:56379',
+        E2E_ENGINE: docker,
+      }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22, cache: pnpm }
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm exec turbo run build --filter=@deployos/api --filter=@deployos/agent
+      - run: pnpm exec vitest run --config tests/vitest.config.ts ${{ matrix.suite }}
+
+  install:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - run: sudo DISPOSABLE_SERVER=yes "$(which node)" tests/install/smoke.mjs
+      - if: failure()
+        run: sudo docker compose -p deployos logs --tail 80 || true
+
+  images:
+    strategy: { matrix: { target: [api, agent, dashboard] } }
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/build-push-action@v6
+        with:
+          {
+            context: .,
+            file: infrastructure/docker/Dockerfile,
+            target: '${{ matrix.target }}',
+            tags: 'deployos/${{ matrix.target }}:ci',
+            load: true,
+            cache-from: type=gha,
+            cache-to: 'type=gha,mode=max',
+          }
+      - name: Scan the image
+        run: docker run --rm -v /var/run/docker.sock:/var/run/docker.sock aquasec/trivy:latest image --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 deployos/${{ matrix.target }}:ci

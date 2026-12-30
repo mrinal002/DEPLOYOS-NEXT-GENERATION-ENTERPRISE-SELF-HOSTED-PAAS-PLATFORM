@@ -1,0 +1,41 @@
+{
+  "name": "deployos",
+  "version": "0.1.0",
+  "private": true,
+  "license": "UNLICENSED",
+  "packageManager": "pnpm@10.34.10",
+  "engines": {
+    "node": ">=22.12"
+  },
+  "scripts": {
+    "dev": "vite-node tests/dev-stack.ts",
+    "build": "turbo run build",
+    "typecheck": "turbo run typecheck",
+    "test": "turbo run test",
+    "lint": "eslint . && prettier --check .",
+    "format": "prettier --write .",
+    "test:integration": "vitest run --config tests/vitest.config.ts integration",
+    "test:e2e": "vitest run --config tests/vitest.config.ts e2e",
+    "db:migrate": "pnpm --filter @deployos/database run migrate:deploy"
+  },
+  "devDependencies": {
+    "@deployos/contracts": "workspace:*",
+    "@deployos/database": "workspace:*",
+    "@deployos/events": "workspace:*",
+    "@deployos/security": "workspace:*",
+    "@eslint/js": "9.39.5",
+    "@types/node": "22.20.8",
+    "@types/ws": "8.18.2",
+    "eslint": "9.39.5",
+    "eslint-plugin-vue": "10.14.0",
+    "ioredis": "5.11.1",
+    "prettier": "3.10.3",
+    "redis-memory-server": "0.18.2",
+    "turbo": "2.11.18",
+    "typescript": "5.9.3",
+    "typescript-eslint": "8.79.0",
+    "vite-node": "3.2.4",
+    "vitest": "3.2.7",
+    "ws": "8.23.4"
+  }
+}

@@ -1,0 +1,50 @@
+export const PERMISSIONS = [
+  'org.read',
+  'org.manage',
+  'member.manage',
+  'role.manage',
+  'billing.read',
+  'billing.manage',
+  'audit.read',
+  'project.read',
+  'project.write',
+  'project.delete',
+  'service.read',
+  'service.write',
+  'service.delete',
+  'service.operate',
+  'deployment.create',
+  'variable.read',
+  'variable.write',
+  'variable.reveal',
+  'domain.manage',
+  'database.manage',
+  'database.credentials',
+  'volume.manage',
+  'repository.manage',
+  'alert.manage',
+] as const;
+export type Permission = (typeof PERMISSIONS)[number];
+
+const viewer: Permission[] = ['org.read', 'project.read', 'service.read', 'variable.read'];
+const developer: Permission[] = [
+  ...viewer,
+  'project.write',
+  'service.write',
+  'service.operate',
+  'deployment.create',
+  'variable.write',
+  'variable.reveal',
+  'domain.manage',
+  'database.manage',
+  'database.credentials',
+  'volume.manage',
+  'repository.manage',
+  'alert.manage',
+];
+export const SYSTEM_ROLES: Record<'Owner' | 'Admin' | 'Developer' | 'Viewer', readonly Permission[]> = {
+  Owner: PERMISSIONS,
+  Admin: PERMISSIONS.filter((p) => p !== 'billing.manage' && p !== 'org.manage'),
+  Developer: developer,
+  Viewer: viewer,
+};
