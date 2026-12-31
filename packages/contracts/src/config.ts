@@ -69,5 +69,17 @@ export const DetectionReport = z.object({
   warnings: z.array(z.string()),
   monorepo: z.object({ tool: z.string(), packages: z.array(z.string()) }).nullable(),
   composeServices: z.array(z.object({ name: z.string(), image: z.string().nullable(), build: z.string().nullable() })),
+  /** Apps found in subfolders. `rootDirectory` and `dockerfilePath` are the settings that build each one. */
+  apps: z
+    .array(
+      z.object({
+        path: z.string(),
+        rootDirectory: z.string(),
+        dockerfilePath: z.string().nullable(),
+        language: z.string(),
+        framework: z.string().nullable(),
+      }),
+    )
+    .default([]),
 });
 export type DetectionReport = z.infer<typeof DetectionReport>;

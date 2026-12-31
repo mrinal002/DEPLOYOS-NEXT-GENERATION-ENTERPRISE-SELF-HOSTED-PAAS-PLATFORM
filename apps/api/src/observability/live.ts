@@ -28,6 +28,11 @@ export class LiveGateway implements OnApplicationShutdown {
     sub.psubscribe('live:*').catch(() => {});
     sub.on('pmessage', (_p: string, ch: string, data: string) => {
       const channel = ch.slice(5);
+      // Access changed. The dashboard reconnects, and every subscription is checked again.
+      if (channel.startsWith('kick:')) {
+        for (const c of this.wss.clients as Set<Client>) if (c.actor.user.id === channel.slice(5)) c.close(4001);
+        return;
+      }
       for (const c of this.wss.clients as Set<Client>)
         if (c.channels.has(channel) && c.bufferedAmount < 5_000_000) c.send(`{"channel":"${channel}","data":${data}}`);
     });
@@ -49,6 +54,10 @@ export class LiveGateway implements OnApplicationShutdown {
         else {
           c.alive = false;
           c.ping();
+          this.guard.sessionIsAlive(c.actor.sessionId!).then(
+            (ok) => ok || c.close(4001),
+            () => {},
+          );
         }
       }
     }, 30000);

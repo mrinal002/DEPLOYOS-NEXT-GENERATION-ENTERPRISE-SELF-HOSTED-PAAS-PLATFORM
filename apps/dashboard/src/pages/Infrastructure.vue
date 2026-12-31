@@ -6,6 +6,7 @@ import Btn from '@/ui/Btn.vue';
 import Empty from '@/ui/Empty.vue';
 import Load from '@/ui/Load.vue';
 import Meter from '@/ui/Meter.vue';
+defineProps<{ title: string }>();
 const q = useGet<any>('/servers', 10000);
 const up = computed(() => q.data.value?.servers.filter((s: any) => s.status === 'ONLINE') ?? []);
 const sum = (f: (s: any) => number) => up.value.reduce((n: number, s: any) => n + (f(s) || 0), 0);
@@ -31,13 +32,13 @@ const alerts = computed(() => {
 </script>
 <template>
   <div class="mb-6 flex items-center justify-between">
-    <h1>Infrastructure</h1>
-    <Btn to="/servers">Manage servers</Btn>
+    <h1>{{ title }}</h1>
+    <Btn to="/admin/servers">Manage servers</Btn>
   </div>
   <Load :q="q" v-slot="{ data }"
     ><Empty v-if="!data.servers.length" title="No servers connected"
       >DeployOS needs at least one server to build and run apps.<template #action
-        ><Btn kind="primary" to="/servers">Add a server</Btn></template
+        ><Btn kind="primary" to="/admin/servers">Add a server</Btn></template
       ></Empty
     >
     <template v-else>

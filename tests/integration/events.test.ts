@@ -3,7 +3,7 @@ import { DEAD_STREAM, EventConsumer, emit, relayOutbox, replay } from '@deployos
 import { Redis } from 'ioredis';
 import { randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, expect, it } from 'vitest';
-import { createDatabase, sleep, until } from '../harness/stack';
+import { createDatabase, createRedis, sleep, until } from '../harness/stack';
 
 const clients: Redis[] = [];
 const open = () => {
@@ -14,7 +14,7 @@ const open = () => {
 };
 let url: string, db: PrismaClient, drop: () => Promise<void>;
 beforeAll(async () => {
-  url = `${process.env.TEST_REDIS_URL}/0`;
+  url = await createRedis();
   const d = await createDatabase();
   drop = d.drop;
   db = new PrismaClient({ datasourceUrl: d.url });

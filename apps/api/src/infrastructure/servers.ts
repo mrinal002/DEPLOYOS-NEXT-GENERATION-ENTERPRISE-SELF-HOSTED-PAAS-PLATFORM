@@ -155,19 +155,31 @@ export class Servers {
               ]
             : [];
         });
+        const before = new Map(
+          (
+            await tx.$queryRaw<{ id: string; tx: bigint }[]>`
+              SELECT DISTINCT ON ("containerId") "containerId" AS id, "networkTxBytes" AS tx FROM "ContainerMetric"
+              WHERE "containerId" = ANY(${samples.map((s) => s.containerId)}::uuid[]) ORDER BY "containerId", ts DESC`
+          ).map((r) => [r.id, Number(r.tx)]),
+        );
         await tx.containerMetric.createMany({ data: samples, skipDuplicates: true });
         const seconds = last?.sampledAt ? Math.min(60, (now.getTime() - Date.parse(last.sampledAt)) / 1000) : 0;
-        const totals = new Map<string, { cpu: number; mem: number }>();
+        const totals = new Map<string, { cpu: number; mem: number; sent: number }>();
         for (const s of samples) {
           const org = byId.get(s.containerId)!.deployment.organizationId,
-            t = totals.get(org) ?? { cpu: 0, mem: 0 };
+            t = totals.get(org) ?? { cpu: 0, mem: 0, sent: 0 };
           t.cpu += (s.cpuPercent / 100) * seconds;
           t.mem += (Number(s.memoryBytes) / 1048576) * (seconds / 3600);
+          // Counters start again at zero when a container restarts.
+          const sent = Number(s.networkTxBytes),
+            last = before.get(s.containerId) ?? 0;
+          t.sent += sent >= last ? sent - last : sent;
           totals.set(org, t);
         }
         for (const [org, t] of [...totals].sort()) {
           await this.billing.meter(tx, org, 'cpu_seconds', t.cpu);
           await this.billing.meter(tx, org, 'memory_mb_hours', t.mem);
+          await this.billing.meter(tx, org, 'network_egress_bytes', t.sent);
         }
       }
       for (const r of rows) {
@@ -194,14 +206,18 @@ export class Servers {
               ...(crashed ? { lastError: reason } : {}),
             },
           });
+        const event = {
+          organizationId: r.deployment.organizationId,
+          containerId: r.id,
+          deploymentId: r.deploymentId,
+          serviceId: r.deployment.serviceId,
+        };
         if (crashed)
           await emit(tx, 'container.crashed', {
-            organizationId: r.deployment.organizationId,
-            containerId: r.id,
-            deploymentId: r.deploymentId,
-            serviceId: r.deployment.serviceId,
-            reason,
+            ...event,
+            reason: running ? `${reason}. It was restarted automatically.` : reason,
           });
+        else if (running && r.status === 'CRASHED') await emit(tx, 'container.recovered', event);
       }
       for (const d of h.databases)
         await tx.databaseInstance.updateMany({
@@ -328,7 +344,7 @@ export class ServersController {
     private audit: Audit,
     private config: Config,
   ) {}
-  @PlatformAdmin()
+  @PlatformAdmin('infrastructure.read')
   @Get()
   async list() {
     const rows = await this.db.server.findMany({
@@ -352,7 +368,7 @@ export class ServersController {
       queue: queue.map((q) => ({ role: q.role, status: q.status, count: q._count })),
     };
   }
-  @PlatformAdmin()
+  @PlatformAdmin('infrastructure.read')
   @Get(':id/metrics')
   metrics(@Param('id') id: string) {
     return this.db.serverMetric.findMany({
@@ -361,7 +377,7 @@ export class ServersController {
       select: { ts: true, cpuPercent: true, memoryUsedMb: true, diskUsedMb: true },
     });
   }
-  @PlatformAdmin()
+  @PlatformAdmin('infrastructure.manage')
   @Post('tokens')
   async token(@Me() me: Actor, @ZBody(CreateServerToken) b: Out<typeof CreateServerToken>) {
     const token = randomToken();
@@ -371,7 +387,7 @@ export class ServersController {
     await this.audit.record(me, 'server.token_created', 'serverToken', t.id, { name: b.name });
     return { token, expiresAt: t.expiresAt, controlPlaneUrl: this.config.PUBLIC_URL, roles: b.roles };
   }
-  @PlatformAdmin()
+  @PlatformAdmin('infrastructure.manage')
   @Patch(':id')
   async drain(@Me() me: Actor, @Param('id') id: string, @ZBody(ServerState) b: Out<typeof ServerState>) {
     const { count } = await this.db.server.updateMany({ where: { id, status: { not: 'REMOVED' } }, data: b });
@@ -379,7 +395,7 @@ export class ServersController {
     await this.audit.record(me, b.draining ? 'server.drained' : 'server.resumed', 'server', id);
     return { id, ...b };
   }
-  @PlatformAdmin()
+  @PlatformAdmin('infrastructure.manage')
   @HttpCode(204)
   @Delete(':id')
   async remove(@Me() me: Actor, @Param('id') id: string) {

@@ -24,3 +24,12 @@
     private addresses of other servers, and sees real client addresses. Internal services listen on 127.0.0.1.
 14. **Logs and short-term metrics also live in PostgreSQL**, so the dashboard works without the optional monitoring stack.
 15. **Fixed security versions of indirect dependencies** are listed under `overrides` in `pnpm-workspace.yaml`.
+16. **Two layers of limits.** An organization has its plan's limits. Everything one owner has, across organizations, also
+    shares an account limit, so more organizations never mean more capacity. An administrator can override either.
+17. **Webhooks belong to the GitHub App.** GitHub sends one signed stream for all repositories, so there is no secret per
+    repository to store. Registering or removing a webhook switches whether DeployOS acts on it.
+18. **GitHub user tokens decide what is visible, installation tokens do the work.** User tokens are encrypted for one user
+    and one GitHub account and are refreshed automatically. Clones use short-lived tokens for a single repository.
+19. **Tenant keys are enforced by the database.** Composite foreign keys make it impossible to store, for example, a
+    deployment whose organization differs from its project's.
+20. **Administrator permissions are a list on the user**, checked per route, for the same reason as decision 9.

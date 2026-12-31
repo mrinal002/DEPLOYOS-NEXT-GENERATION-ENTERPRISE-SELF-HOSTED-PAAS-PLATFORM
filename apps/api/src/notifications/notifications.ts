@@ -1,7 +1,17 @@
-import { ChannelInput, EVENT_SCHEMAS, Page, type EventEnvelope, type Out } from '@deployos/contracts';
+import {
+  ChannelInput,
+  EVENT_SCHEMAS,
+  LIMITS,
+  NOTIFIABLE,
+  NotificationPreferences,
+  Page,
+  type EventEnvelope,
+  type LimitKey,
+  type Out,
+} from '@deployos/contracts';
 import type { Tx } from '@deployos/database';
 import { UnsafeUrlError, assertPublicHttps } from '@deployos/security';
-import { Controller, Delete, Get, HttpCode, Injectable, Param, Post } from '@nestjs/common';
+import { Controller, Delete, Get, HttpCode, Injectable, Param, Post, Put } from '@nestjs/common';
 import { ApiTags } from '@nestjs/swagger';
 import { request } from 'node:https';
 import { Audit, Authenticated, Can, Me, type Actor } from '../core/auth.js';
@@ -11,7 +21,16 @@ import { Db, Secrets, log } from '../core/infra.js';
 import { GithubApi } from '../repositories/github-api.js';
 import { Mailer } from './mailer.js';
 
-type Message = { title: string; body: string; link?: string; organizationId: string | null; admins?: boolean };
+type Message = {
+  title: string;
+  body: string;
+  link?: string;
+  organizationId: string | null;
+  admins?: boolean;
+  userId?: string;
+  /** At most once a day for each title. */
+  once?: boolean;
+};
 /** Sends JSON to a user-supplied URL. The connection is pinned to the address that was checked and redirects are not followed. */
 export async function postWebhook(target: string, body: unknown) {
   const { url, addresses } = await assertPublicHttps(target);
@@ -57,33 +76,38 @@ export class Notifications {
   ) {}
   private async describe(e: EventEnvelope, tx: Tx): Promise<Message | null> {
     const service = async (id: string) => (await tx.service.findUnique({ where: { id } }))?.name ?? 'A service';
+    const deployment = async (
+      p: { organizationId: string; deploymentId: string; serviceId: string },
+      what: string,
+      body: string,
+    ): Promise<Message> => ({
+      organizationId: p.organizationId,
+      title: `${await service(p.serviceId)} ${what}`,
+      body,
+      link: `/deployments/${p.deploymentId}`,
+    });
     switch (e.type) {
+      case 'deployment.started':
+        return deployment(e.payload, 'is deploying', 'The build has started.');
+      case 'build.completed':
+        return deployment(e.payload, 'was built', 'The new version starts next.');
+      case 'build.failed':
+        return deployment(e.payload, 'did not build', 'Open the build log to see why.');
       case 'deployment.failed':
-        return {
-          organizationId: e.payload.organizationId,
-          title: `${await service(e.payload.serviceId)} failed to deploy`,
-          body: e.payload.reason ?? 'Open the deployment to see why.',
-          link: `/deployments/${e.payload.deploymentId}`,
-        };
+        return deployment(e.payload, 'failed to deploy', e.payload.reason ?? 'Open the deployment to see why.');
       case 'deployment.completed':
-        return {
-          organizationId: e.payload.organizationId,
-          title: `${await service(e.payload.serviceId)} is live`,
-          body: 'The new version is serving traffic.',
-          link: `/deployments/${e.payload.deploymentId}`,
-        };
+        return deployment(e.payload, 'is live', 'The new version is serving traffic.');
       case 'deployment.rolled_back':
-        return {
-          organizationId: e.payload.organizationId,
-          title: `${await service(e.payload.serviceId)} was rolled back`,
-          body: 'The earlier version is serving traffic again.',
-          link: `/deployments/${e.payload.deploymentId}`,
-        };
+        return deployment(e.payload, 'was rolled back', 'The earlier version is serving traffic again.');
       case 'container.crashed':
+      case 'container.recovered':
         return {
           organizationId: e.payload.organizationId,
-          title: `${await service(e.payload.serviceId)} crashed`,
-          body: e.payload.reason ?? 'The container stopped unexpectedly.',
+          title: `${await service(e.payload.serviceId)} ${e.type === 'container.crashed' ? 'crashed' : 'recovered'}`,
+          body:
+            e.type === 'container.crashed'
+              ? (e.payload.reason ?? 'The container stopped unexpectedly.')
+              : 'The container is running again.',
           link: `/services/${e.payload.serviceId}`,
         };
       case 'resource.limit.exceeded':
@@ -93,11 +117,50 @@ export class Notifications {
           body: `${e.payload.value}% used, alert set at ${e.payload.threshold}%.`,
           link: `/services/${e.payload.serviceId}`,
         };
+      case 'quota.exceeded': {
+        const name = LIMITS[e.payload.limit as LimitKey] ?? e.payload.limit;
+        return {
+          organizationId: e.payload.organizationId,
+          title: `Limit reached: ${name}`,
+          body: `The limit is ${e.payload.allowed}. Free some up, or ask for a larger plan.`,
+          link: '/usage',
+          once: true,
+        };
+      }
+      case 'plan.changed':
+        return {
+          organizationId: e.payload.organizationId,
+          title: `Your plan is now ${e.payload.planName}`,
+          body: 'The new limits apply from now on.',
+          link: '/usage',
+        };
       case 'domain.verified':
         return {
           organizationId: e.payload.organizationId,
           title: `${e.payload.hostname} is verified`,
           body: 'Traffic to this domain now reaches your service.',
+          link: '/domains',
+        };
+      case 'certificate.issued':
+        return {
+          organizationId: e.payload.organizationId,
+          title: `${e.payload.hostname} has an SSL certificate`,
+          body: `It is valid until ${e.payload.notAfter.slice(0, 10)} and renews by itself.`,
+          link: '/domains',
+        };
+      case 'user.suspended':
+        return {
+          organizationId: null,
+          userId: e.payload.userId,
+          title: 'Your account is suspended',
+          body: `Reason: ${e.payload.reason}`,
+        };
+      case 'user.reactivated':
+        return {
+          organizationId: null,
+          userId: e.payload.userId,
+          title: 'Your account is active again',
+          body: 'You can sign in and deploy again.',
         };
       case 'worker.disconnected':
         return {
@@ -105,28 +168,56 @@ export class Notifications {
           admins: true,
           title: `Server ${e.payload.name} is offline`,
           body: 'It stopped sending heartbeats. Apps on it may be down.',
-          link: '/servers',
+          link: '/admin/servers',
         };
       default:
         return null;
     }
   }
+  private recipients(m: Message, tx: Tx) {
+    return tx.user.findMany({
+      where: {
+        deletedAt: null,
+        ...(m.userId
+          ? { id: m.userId }
+          : m.admins
+            ? { isPlatformAdmin: true }
+            : { memberships: { some: { organizationId: m.organizationId! } } }),
+      },
+      include: { notificationPreferences: true },
+    });
+  }
   handle = async (e: EventEnvelope, tx: Tx) => {
     const m = await this.describe(e, tx);
     if (!m) return;
-    const users = m.admins
-      ? (await tx.user.findMany({ where: { isPlatformAdmin: true, deletedAt: null } })).map((u) => u.id)
-      : (await tx.organizationMember.findMany({ where: { organizationId: m.organizationId! } })).map((u) => u.userId);
-    await tx.notification.createMany({
-      data: users.map((userId) => ({
-        userId,
-        organizationId: m.organizationId,
-        type: e.type,
-        title: m.title,
-        body: m.body,
-        link: m.link,
-      })),
+    const today = new Date(Date.now() - 86400000);
+    if (
+      m.once &&
+      (await tx.notification.findFirst({
+        where: { organizationId: m.organizationId, type: e.type, title: m.title, createdAt: { gt: today } },
+      }))
+    )
+      return;
+    const defaults = NOTIFIABLE[e.type as keyof typeof NOTIFIABLE] as { email: boolean } | undefined;
+    const users = (await this.recipients(m, tx)).map((u) => {
+      const own = defaults && u.notificationPreferences.find((p) => p.event === e.type);
+      // Notices about the account itself and about servers cannot be turned off.
+      return { ...u, inApp: own?.inApp ?? true, byEmail: own?.email ?? defaults?.email ?? true };
     });
+    await tx.notification.createMany({
+      data: users
+        .filter((u) => u.inApp)
+        .map((u) => ({
+          userId: u.id,
+          organizationId: m.organizationId,
+          type: e.type,
+          title: m.title,
+          body: m.body,
+          link: m.link,
+        })),
+    });
+    const text = `${m.body}\n\n${m.link ? this.config.PUBLIC_URL + m.link : ''}`;
+    for (const u of users) if (u.byEmail) await this.mailer.send(u.email, m.title, text);
     if (!m.organizationId) return;
     for (const c of await tx.notificationChannel.findMany({
       where: { organizationId: m.organizationId, events: { has: e.type } },
@@ -135,8 +226,7 @@ export class Notifications {
       let lastError: string | null = null;
       // One broken channel must not block the others, so its error is shown in settings instead of being retried.
       try {
-        if (c.kind === 'EMAIL')
-          await this.mailer.send(target, m.title, `${m.body}\n\n${m.link ? this.config.PUBLIC_URL + m.link : ''}`);
+        if (c.kind === 'EMAIL') await this.mailer.send(target, m.title, text);
         else
           await postWebhook(target, {
             event: e.type,
@@ -154,6 +244,18 @@ export class Notifications {
       if (lastError !== c.lastError) await tx.notificationChannel.update({ where: { id: c.id }, data: { lastError } });
     }
   };
+  /** Tells every active user. */
+  async announce(title: string, body: string, email: boolean) {
+    const users = await this.db.user.findMany({
+      where: { deletedAt: null, suspendedAt: null },
+      select: { id: true, email: true },
+    });
+    await this.db.notification.createMany({
+      data: users.map((u) => ({ userId: u.id, type: 'announcement', title, body })),
+    });
+    if (email) for (const u of users) await this.mailer.send(u.email, title, body);
+    return users.length;
+  }
   /** Reports deployment status on the commit in GitHub. */
   githubStatus = async (e: EventEnvelope, tx: Tx) => {
     if (!e.type.startsWith('deployment.') || !this.config.githubReady) return;
@@ -208,6 +310,34 @@ export class NotificationsController {
       where: { userId: me.user.id, readAt: null },
       data: { readAt: new Date() },
     });
+  }
+  @Authenticated()
+  @Get('notifications/preferences')
+  async preferences(@Me() me: Actor) {
+    const own = new Map(
+      (await this.db.notificationPreference.findMany({ where: { userId: me.user.id } })).map((p) => [p.event, p]),
+    );
+    return Object.entries(NOTIFIABLE).map(([event, d]) => ({
+      event,
+      label: d.label,
+      inApp: own.get(event)?.inApp ?? true,
+      email: own.get(event)?.email ?? d.email,
+    }));
+  }
+  @Authenticated()
+  @HttpCode(204)
+  @Put('notifications/preferences')
+  async setPreferences(@Me() me: Actor, @ZBody(NotificationPreferences) b: Out<typeof NotificationPreferences>) {
+    const userId = me.user.id;
+    await this.db.$transaction(
+      b.preferences.map(({ event, ...data }) =>
+        this.db.notificationPreference.upsert({
+          where: { userId_event: { userId, event } },
+          create: { userId, event, ...data },
+          update: data,
+        }),
+      ),
+    );
   }
   @Can('org.read', 'organization')
   @Get('organizations/:id/channels')

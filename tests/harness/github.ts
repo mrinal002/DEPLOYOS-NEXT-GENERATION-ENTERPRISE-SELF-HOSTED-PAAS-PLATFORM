@@ -6,13 +6,30 @@ import type { AddressInfo } from 'node:net';
 import { dirname, join } from 'node:path';
 import { git, githubKeys } from './stack';
 
+type Person = { id: number; login: string; installations: { id: number; account: { login: string } }[] };
+/** The authorization code decides who signs in. Each installation covers the repositories of its account. */
+const PEOPLE: Record<string, Person> = {
+  good: { id: 42, login: 'octo', installations: [{ id: 7, account: { login: 'acme' } }] },
+  alice: { id: 101, login: 'alice', installations: [{ id: 11, account: { login: 'alice' } }] },
+  bob: { id: 102, login: 'bob', installations: [{ id: 12, account: { login: 'bob' } }] },
+  // Works at acme, but may only open some of its repositories.
+  carol: { id: 103, login: 'carol', installations: [{ id: 7, account: { login: 'acme' } }] },
+};
+const OWNER: Record<string, string> = { '7': 'acme', '11': 'alice', '12': 'bob' };
 /** A local stand-in for GitHub: a real git server over HTTP plus the API calls DeployOS makes. Private repositories need a valid token. */
 export async function startGithub(dir: string) {
   const root = join(dir, 'git');
   mkdirSync(root, { recursive: true });
-  const tokens = new Map<string, { repositories?: string[]; permissions: Record<string, string> }>();
+  const tokens = new Map<
+    string,
+    { repositories?: string[]; permissions: Record<string, string>; installation: string }
+  >();
+  const people = new Map<string, Person>(),
+    refreshTokens = new Map<string, Person>(),
+    issuedWith = new Map<string, string>();
+  let expiresIn: number | undefined;
   const statuses: { sha: string; state: string; context: string }[] = [];
-  const repos = new Map<string, { private: boolean }>();
+  const repos = new Map<string, { private: boolean; hiddenFrom?: string[] }>();
   const json = (res: import('node:http').ServerResponse, status: number, body: unknown) =>
     res.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify(body));
   const server = createServer(async (req, res) => {
@@ -31,7 +48,11 @@ export async function startGithub(dir: string) {
       const grant = tokens.get(token ?? '');
       if (
         repo.private &&
-        !(grant?.permissions.contents && (!grant.repositories || grant.repositories.includes(m[1]!.split('/')[1]!)))
+        !(
+          grant?.permissions.contents &&
+          m[1]!.startsWith(`${OWNER[grant.installation]}/`) &&
+          (!grant.repositories || grant.repositories.includes(m[1]!.split('/')[1]!))
+        )
       )
         return void res.writeHead(401, { 'www-authenticate': 'Basic realm="git"' }).end();
       const cgi = spawn('git', ['http-backend'], {
@@ -66,21 +87,50 @@ export async function startGithub(dir: string) {
     }
     const auth = (req.headers.authorization ?? '').replace('Bearer ', '');
     const data = body.length ? JSON.parse(body.toString()) : {};
-    if (path === '/login/oauth/access_token')
-      return json(res, 200, data.code === 'good' ? { access_token: 'user-token' } : { error: 'bad_verification_code' });
-    if (path === '/user') return json(res, 200, { id: 42, login: 'octo', name: 'Octo' });
-    if (path === '/user/emails') return json(res, 200, [{ email: 'octo@example.com', primary: true, verified: true }]);
-    if (path === '/user/installations')
-      return json(res, 200, { installations: [{ id: 7, account: { login: 'acme' } }] });
-    if (/^\/app\/installations\/7\/access_tokens$/.test(path)) {
+    if (path === '/login/oauth/access_token') {
+      const who = data.grant_type === 'refresh_token' ? refreshTokens.get(data.refresh_token) : PEOPLE[data.code];
+      if (!who) return json(res, 200, { error: 'bad_verification_code' });
+      // As at GitHub, using a refresh token ends both itself and the access token it came with.
+      refreshTokens.delete(data.refresh_token);
+      people.delete(issuedWith.get(data.refresh_token) ?? '');
+      const token = `ghu_${randomUUID().replace(/-/g, '')}`,
+        refresh = `ghr_${randomUUID().replace(/-/g, '')}`;
+      people.set(token, who);
+      refreshTokens.set(refresh, who);
+      issuedWith.set(refresh, token);
+      return json(res, 200, {
+        access_token: token,
+        ...(expiresIn ? { expires_in: expiresIn, refresh_token: refresh } : {}),
+      });
+    }
+    if (/^\/applications\/cid\/token$/.test(path)) {
+      people.delete(data.access_token);
+      return void res.writeHead(204).end();
+    }
+    const person = people.get(auth);
+    if (path.startsWith('/user') && !person) return json(res, 401, {});
+    if (path === '/user') return json(res, 200, { id: person!.id, login: person!.login, name: person!.login });
+    if (path === '/user/emails')
+      return json(res, 200, [{ email: `${person!.login}@example.com`, primary: true, verified: true }]);
+    if (path === '/user/installations') return json(res, 200, { installations: person!.installations });
+    const installation = /^\/app\/installations\/(\d+)\/access_tokens$/.exec(path)?.[1];
+    if (installation && OWNER[installation]) {
       const [h, p, s] = auth.split('.');
       if (!s || !createVerify('RSA-SHA256').update(`${h}.${p}`).verify(githubKeys.publicKey, s, 'base64url'))
         return json(res, 401, {});
       const token = `ghs_${randomUUID().replace(/-/g, '')}`;
-      tokens.set(token, data);
+      tokens.set(token, { ...data, installation });
       return json(res, 201, { token });
     }
-    if (!tokens.has(auth)) return json(res, 401, {});
+    const grant = tokens.get(auth);
+    if (!grant && !person) return json(res, 401, {});
+    /** An installation token reaches its account's repositories. A person also needs access of their own. */
+    const visible = (n: string) =>
+      grant
+        ? n.startsWith(`${OWNER[grant.installation]}/`) &&
+          (!grant.repositories || grant.repositories.includes(n.split('/')[1]!))
+        : person!.installations.some((i) => n.startsWith(`${i.account.login}/`)) &&
+          !repos.get(n)!.hiddenFrom?.includes(person!.login);
     const describe = (n: string) => ({
       full_name: n,
       clone_url: `${base}/${n}.git`,
@@ -89,10 +139,14 @@ export async function startGithub(dir: string) {
       pushed_at: null,
       description: null,
     });
-    if (path === '/installation/repositories')
-      return json(res, 200, { total_count: repos.size, repositories: [...repos.keys()].map(describe) });
+    const listed = /^\/user\/installations\/(\d+)\/repositories$/.exec(path)?.[1];
+    if (listed) {
+      if (!person!.installations.some((i) => String(i.id) === listed)) return json(res, 403, {});
+      const names = [...repos.keys()].filter((n) => n.startsWith(`${OWNER[listed]}/`) && visible(n));
+      return json(res, 200, { total_count: names.length, repositories: names.map(describe) });
+    }
     const r = /^\/repos\/([\w.-]+\/[\w.-]+)(?:\/(\w+)(?:\/(\w+))?)?$/.exec(path);
-    if (!r || !repos.has(r[1]!)) return json(res, 404, {});
+    if (!r || !repos.has(r[1]!) || !visible(r[1]!)) return json(res, 404, {});
     const bare = join(root, `${r[1]}.git`);
     if (!r[2]) return json(res, 200, describe(r[1]!));
     if (r[2] === 'branches')
@@ -137,11 +191,25 @@ export async function startGithub(dir: string) {
     base,
     env,
     statuses,
+    /** Makes user tokens issued from now on expire, as GitHub Apps normally do. */
+    expireTokensAfter: (seconds: number) => {
+      expiresIn = seconds;
+    },
+    /** What happens when somebody removes the app in their GitHub settings. */
+    withdraw: (login: string) => {
+      for (const m of [people, refreshTokens]) for (const [k, p] of m) if (p.login === login) m.delete(k);
+    },
+    userTokens: () => [...people.keys(), ...refreshTokens.keys()],
+    /** Access tokens GitHub still accepts for one person. */
+    userTokensOf: (login: string) => [...people].filter(([, p]) => p.login === login).map(([token]) => token),
+    hide: (repo: string, login: string) => {
+      (repos.get(repo)!.hiddenFrom ??= []).push(login);
+    },
     /** Commits files to a branch and returns the new commit. */
     commit(
       name: string,
       files: Record<string, string>,
-      o: { branch?: string; private?: boolean; message?: string } = {},
+      o: { branch?: string; private?: boolean; message?: string; submodules?: Record<string, string> } = {},
     ) {
       const bare = join(root, `${name}.git`),
         work = join(dir, 'work', name),
@@ -161,6 +229,10 @@ export async function startGithub(dir: string) {
         writeFileSync(join(work, f), text);
       }
       git(work, 'add', '-A');
+      for (const [path, sha] of Object.entries(o.submodules ?? {})) {
+        mkdirSync(join(work, path), { recursive: true });
+        git(work, 'update-index', '--add', '--cacheinfo', `160000,${sha},${path}`);
+      }
       git(work, 'commit', '--quiet', '--allow-empty', '-m', o.message ?? 'Update');
       git(work, 'push', '--quiet', '--force', 'origin', branch);
       return git(work, 'rev-parse', 'HEAD');

@@ -3,7 +3,7 @@ import { computed, nextTick, ref, watch } from 'vue';
 import { useRouter } from 'vue-router';
 import { useSession } from '@/lib/session';
 import { useGet } from '@/lib/use';
-import { NAV } from '@/lib/nav';
+import { ADMIN_NAV, NAV } from '@/lib/nav';
 import Modal from './Modal.vue';
 const open = defineModel<boolean>('open', { required: true });
 const session = useSession(),
@@ -14,9 +14,11 @@ const session = useSession(),
 const projects = useGet<any[]>(() => (open.value && session.org ? `/organizations/${session.org.id}/projects` : null));
 const items = computed(() => {
   const all = [
-    ...NAV.filter((n) => !n.admin || session.user?.isPlatformAdmin).map((n) => ({
+    { name: 'New project from GitHub', kind: 'Action', to: '/new' },
+    ...NAV.map((n) => ({ name: n.name, kind: 'Page', to: n.to })),
+    ...ADMIN_NAV.filter((n) => session.admin(n.need)).map((n) => ({
       name: n.name,
-      kind: 'Page',
+      kind: 'Administration',
       to: n.to,
     })),
     ...(projects.data.value ?? []).flatMap((p) => [

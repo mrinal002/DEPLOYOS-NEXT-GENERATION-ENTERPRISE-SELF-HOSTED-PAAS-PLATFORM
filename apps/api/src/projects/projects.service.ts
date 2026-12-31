@@ -16,14 +16,15 @@ export class Projects {
     private deployments: Deployments,
   ) {}
   async create(actor: Actor, organizationId: string, name: string, description: string) {
-    await this.billing.assertWithin(organizationId, 'projects');
     const slug = await this.freeSlug(name, (s) =>
       this.db.project.findUnique({ where: { organizationId_slug: { organizationId, slug: s } } }),
     );
     return this.db.$transaction(async (tx) => {
+      await this.billing.reserve(tx, organizationId, { projects: 1 });
       const p = await tx.project.create({
         data: {
           organizationId,
+          createdById: actor.user.id,
           name,
           description,
           slug,

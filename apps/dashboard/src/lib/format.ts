@@ -36,6 +36,8 @@ export function bytes(n: number | null | undefined) {
   }
   return `${n >= 100 || i === 0 ? Math.round(n) : n.toFixed(1)} ${u[i]}`;
 }
+/** "1 project", "2 projects". Words with another plural pass it. */
+export const many = (n: number, one: string, more = `${one}s`) => `${n.toLocaleString()} ${n === 1 ? one : more}`;
 export const mb = (n: number) => bytes(n * 1048576);
 export const sha = (s: string | null | undefined) => s?.slice(0, 7) ?? '';
 export const date = (d: string | Date) =>

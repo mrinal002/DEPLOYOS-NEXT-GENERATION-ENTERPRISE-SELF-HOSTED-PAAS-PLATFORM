@@ -138,24 +138,25 @@ export class ProjectsController {
   async createService(@Me() me: Actor, @ZBody(CreateService) b: Out<typeof CreateService>) {
     const organizationId = me.organizationId!;
     await this.billing.assertResources(organizationId, b.cpu, b.memoryMb);
-    const limits = await this.billing.limits(organizationId);
-    if (
-      (await this.db.service.count({ where: { projectId: b.projectId, deletedAt: null } })) >= limits.servicesPerProject
-    )
-      throw new AppError(402, 'PLAN_LIMIT', `Your plan allows ${limits.servicesPerProject} services per project`);
     const repo = await this.repos.resolve(organizationId, b.repositoryUrl, b.repositoryId);
     const slug = await this.projects.freeSlug(b.name, (s) =>
       this.db.service.findUnique({ where: { projectId_slug: { projectId: b.projectId, slug: s } } }),
     );
     const { repositoryUrl: _u, repositoryId: _r, ...rest } = b;
-    const s = await this.db.service.create({
-      data: {
-        ...rest,
-        slug,
-        repositoryUrl: repo.cloneUrl,
-        repositoryName: repo.fullName,
-        repositoryId: repo.repositoryId ?? null,
-      },
+    const s = await this.db.$transaction(async (tx) => {
+      const { organization: limits } = await this.billing.reserve(tx, organizationId, { services: 1 });
+      if ((await tx.service.count({ where: { projectId: b.projectId, deletedAt: null } })) >= limits.servicesPerProject)
+        throw new AppError(402, 'PLAN_LIMIT', `Your plan allows ${limits.servicesPerProject} services per project`);
+      return tx.service.create({
+        data: {
+          ...rest,
+          slug,
+          createdById: me.user.id,
+          repositoryUrl: repo.cloneUrl,
+          repositoryName: repo.fullName,
+          repositoryId: repo.repositoryId ?? null,
+        },
+      });
     });
     await this.audit.record(me, 'service.created', 'service', s.id, { name: s.name, repository: repo.fullName });
     return s;

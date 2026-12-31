@@ -122,6 +122,9 @@ async function submit() {
           >Forgot your password?</RouterLink
         >
       </p>
+      <p v-if="status?.supportEmail" class="mt-4 text-ink-2">
+        Need help? <a class="link" :href="`mailto:${status.supportEmail}`">{{ status.supportEmail }}</a>
+      </p>
     </div>
   </main>
 </template>

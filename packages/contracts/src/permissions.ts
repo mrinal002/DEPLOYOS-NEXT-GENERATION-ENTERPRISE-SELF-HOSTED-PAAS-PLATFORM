@@ -48,3 +48,22 @@ export const SYSTEM_ROLES: Record<'Owner' | 'Admin' | 'Developer' | 'Viewer', re
   Developer: developer,
   Viewer: viewer,
 };
+
+/** What a platform administrator may do. The super administrator has all of these and alone manages administrators. */
+export const ADMIN_PERMISSIONS = {
+  'users.read': 'See users',
+  'users.manage': 'Create, edit, suspend and delete users, and reset sign-ins',
+  'tenants.read': 'See organizations, projects, repositories, domains, databases and storage',
+  'tenants.manage': 'Suspend organizations, change limits, delete projects and databases, disconnect GitHub',
+  'deployments.read': 'See deployments and containers',
+  'deployments.manage': 'Cancel deployments and stop services',
+  'logs.read': 'Read build and runtime logs. Each look is recorded',
+  'infrastructure.read': 'See servers, workers and platform health',
+  'infrastructure.manage': 'Add, drain and remove servers',
+  'billing.read': 'See plans, subscriptions, invoices and usage',
+  'billing.manage': 'Edit plans and assign them',
+  'audit.read': 'Read the platform audit log',
+  'settings.manage': 'Change platform settings and send announcements',
+} as const;
+export type AdminPermission = keyof typeof ADMIN_PERMISSIONS;
+export const ADMIN_PERMISSION_KEYS = Object.keys(ADMIN_PERMISSIONS) as AdminPermission[];

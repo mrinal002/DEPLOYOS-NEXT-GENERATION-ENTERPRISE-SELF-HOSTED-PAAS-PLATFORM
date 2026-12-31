@@ -1,7 +1,8 @@
 import { PrismaClient } from '@deployos/database';
+import { Redis } from 'ioredis';
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { generateKeyPairSync, randomBytes } from 'node:crypto';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -58,7 +59,11 @@ export async function createDatabase() {
     u.pathname = `/${name}`;
     return u.toString();
   };
-  const sql = readFileSync(join(ROOT, 'packages/database/prisma/migrations/20261231000000_init/migration.sql'), 'utf8');
+  const migrations = join(ROOT, 'packages/database/prisma/migrations');
+  const sql = readdirSync(migrations, { withFileTypes: true })
+    .filter((d) => d.isDirectory())
+    .map((d) => readFileSync(join(migrations, d.name, 'migration.sql'), 'utf8'))
+    .join('\n');
   const template = `dos_template_${Buffer.from(sql).reduce((h, b) => (h * 31 + b) >>> 0, 7)}`,
     name = `dos_test_${randomBytes(6).toString('hex')}`;
   await admin
@@ -182,11 +187,21 @@ export class User {
 }
 export const PASSWORD = 'correct horse battery';
 
+/** Every stack gets its own empty Redis database, so stacks running side by side never take each other's events. */
+export async function createRedis() {
+  const url = process.env.TEST_REDIS_URL!,
+    counter = new Redis(url),
+    n = 1 + ((await counter.incr('test-stacks')) % 15);
+  await counter.select(n);
+  await counter.flushdb();
+  await counter.quit();
+  return `${url}/${n}`;
+}
+
 export async function startStack(extra: NodeJS.ProcessEnv = {}) {
-  const [port, database] = await Promise.all([freePort(), createDatabase()]);
+  const [port, database, redis] = await Promise.all([freePort(), createDatabase(), createRedis()]);
   const dir = mkdtempSync(join(tmpdir(), 'dos-stack-'));
   const base = `http://127.0.0.1:${port}`;
-  const redis = `${process.env.TEST_REDIS_URL}/${1 + (process.pid % 15)}`;
   const env: NodeJS.ProcessEnv = {
     NODE_ENV: 'test',
     PORT: String(port),

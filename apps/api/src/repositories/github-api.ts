@@ -4,6 +4,8 @@ import { Config } from '../core/config.js';
 import { AppError } from '../core/http.js';
 import { Db, log } from '../core/infra.js';
 
+export type UserTokens = { accessToken: string; refreshToken: string | null; expiresAt: Date | null };
+type TokenResponse = { access_token?: string; refresh_token?: string; expires_in?: number };
 type Installation = { id: number; account: { login: string } };
 export type GithubRepo = {
   full_name: string;
@@ -51,6 +53,7 @@ export class GithubApi {
         res.status === 404
           ? 'GitHub could not find that, or the app has no access to it'
           : `GitHub returned an error (${res.status})`,
+        { github: res.status },
       );
     }
     return (res.status === 204 ? undefined : await res.json()) as T;
@@ -79,7 +82,7 @@ export class GithubApi {
     });
     return r.token;
   }
-  async exchangeCode(code: string) {
+  private async userToken(grant: Record<string, string>): Promise<UserTokens | null> {
     const res = await fetch(`${this.config.GITHUB_WEB_URL}/login/oauth/access_token`, {
       method: 'POST',
       signal: AbortSignal.timeout(10000),
@@ -87,12 +90,45 @@ export class GithubApi {
       body: JSON.stringify({
         client_id: this.config.GITHUB_CLIENT_ID,
         client_secret: this.config.GITHUB_CLIENT_SECRET,
-        code,
+        ...grant,
       }),
+    }).catch(() => null);
+    if (!res || res.status >= 500)
+      throw new AppError(502, 'GITHUB_UNREACHABLE', 'GitHub could not be reached. Try again.');
+    const b = (await res.json()) as TokenResponse;
+    return b.access_token
+      ? {
+          accessToken: b.access_token,
+          refreshToken: b.refresh_token ?? null,
+          expiresAt: b.expires_in ? new Date(Date.now() + b.expires_in * 1000) : null,
+        }
+      : null;
+  }
+  async exchangeCode(code: string) {
+    const t = await this.userToken({ code });
+    if (!t) throw new AppError(401, 'GITHUB_DENIED', 'GitHub did not accept the sign-in');
+    return t;
+  }
+  /** Returns null when GitHub refuses, which means the person has to connect again. */
+  refreshUserToken = (refreshToken: string) =>
+    this.userToken({ grant_type: 'refresh_token', refresh_token: refreshToken });
+  async revokeUserToken(token: string) {
+    const res = await fetch(`${this.config.GITHUB_API_URL}/applications/${this.config.GITHUB_CLIENT_ID}/token`, {
+      method: 'DELETE',
+      signal: AbortSignal.timeout(10000),
+      headers: {
+        accept: 'application/vnd.github+json',
+        'user-agent': 'DeployOS',
+        'content-type': 'application/json',
+        authorization: `Basic ${Buffer.from(`${this.config.GITHUB_CLIENT_ID}:${this.config.GITHUB_CLIENT_SECRET}`).toString('base64')}`,
+      },
+      body: JSON.stringify({ access_token: token }),
     });
-    const body = (await res.json()) as { access_token?: string };
-    if (!body.access_token) throw new AppError(401, 'GITHUB_DENIED', 'GitHub did not accept the sign-in');
-    return body.access_token;
+    if (!res.ok && res.status !== 404 && res.status !== 422) throw new Error(`GitHub returned ${res.status}`);
+  }
+  async identity(token: string) {
+    const u = await this.call<{ id: number; login: string }>(token, '/user');
+    return { id: String(u.id), login: u.login };
   }
   async userProfile(token: string) {
     const [u, emails] = await Promise.all([
@@ -105,21 +141,15 @@ export class GithubApi {
   }
   userInstallations = async (token: string) =>
     (await this.call<{ installations: Installation[] }>(token, '/user/installations?per_page=100')).installations;
-  async saveConnection(organizationId: string, installationId: string, accountLogin: string) {
-    return this.db.repositoryConnection.upsert({
-      where: { organizationId_installationId: { organizationId, installationId } },
-      create: { organizationId, installationId, accountLogin },
-      update: { accountLogin, suspendedAt: null },
-    });
-  }
-  async installationRepos(installationId: string, page: number) {
-    const token = await this.repositoryToken(installationId, undefined, { metadata: 'read' });
+  /** Repositories of an installation that this person can see. The installation itself may reach many more. */
+  async userRepos(token: string, installationId: string, page: number) {
     const r = await this.call<{ total_count: number; repositories: GithubRepo[] }>(
       token,
-      `/installation/repositories?per_page=100&page=${page}`,
+      `/user/installations/${encodeURIComponent(installationId)}/repositories?per_page=100&page=${page}`,
     );
     return { total: r.total_count, items: r.repositories };
   }
+  userRepo = (token: string, fullName: string) => this.call<GithubRepo>(token, `/repos/${fullName}`);
   async repo(installationId: string, fullName: string) {
     return this.call<GithubRepo>(
       await this.repositoryToken(installationId, fullName, { metadata: 'read' }),

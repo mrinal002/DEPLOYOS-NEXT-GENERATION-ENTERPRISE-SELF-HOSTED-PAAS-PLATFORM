@@ -449,6 +449,85 @@ function staticSite(c: Ctx): Draft | null {
   });
 }
 const DETECTORS = [node, python, php, go, rust, java, dotnet, ruby, staticSite];
+const runnable = (d: Draft) => !!d.startCommand || d.extra.serve === 'static';
+/** The first stack that can be started wins, so a package.json that only holds tooling does not hide the real app. */
+function detectStack(c: Ctx, evidence: DetectionReport['evidence'], warnings: string[]): Draft | null {
+  let first: { draft: Draft; evidence: typeof evidence; warnings: string[] } | null = null;
+  const from = [evidence.length, warnings.length] as const;
+  for (const detector of DETECTORS) {
+    const d = detector(c);
+    if (d && runnable(d)) return d;
+    const found = { evidence: evidence.splice(from[0]), warnings: warnings.splice(from[1]) };
+    if (d) first ??= { draft: d, ...found };
+  }
+  if (!first) return null;
+  evidence.push(...first.evidence);
+  warnings.push(...first.warnings);
+  return first.draft;
+}
+
+const MARKER =
+  /^(package\.json|Dockerfile|pyproject\.toml|requirements\.txt|Pipfile|manage\.py|composer\.json|index\.php|go\.mod|Cargo\.toml|pom\.xml|build\.gradle(\.kts)?|Gemfile|index\.html|[^/]+\.csproj)$/;
+/** Folders that hold tooling, samples or infrastructure rather than something a visitor opens. */
+const NOT_AN_APP =
+  /^(\..*|node_modules|vendor|tests?|__tests__|e2e|examples?|samples?|fixtures|docs?|docker|deploy|deployment|infra|infrastructure|scripts|tools|packages?-lock|dist|build|out|target|public|static|assets)$/i;
+/** Whether a Dockerfile was written to be built from the repository's top folder instead of its own. */
+function needsTopContext(files: RepoFiles, dir: string, dockerfile: string) {
+  const all = files.list();
+  const exists = (p: string) => all.some((f) => f === p || f.startsWith(`${p}/`));
+  let own = 0,
+    top = 0;
+  for (const [, args] of dockerfile.replace(/\\\r?\n/g, ' ').matchAll(/^\s*(?:COPY|ADD)\s+(.+)$/gim)) {
+    if (/--from=|<<|^\s*\[/.test(args!)) continue;
+    for (const s of args!
+      .split(/\s+/)
+      .filter((a) => a && !a.startsWith('--'))
+      .slice(0, -1)) {
+      const path = s.replace(/^\.?\//, '').replace(/\/$/, '');
+      if (!path || path === '.' || /[*?$[]|^https?:/.test(path)) continue;
+      if (exists(`${dir}/${path}`)) own++;
+      else if (exists(path)) top++;
+    }
+  }
+  return top > own;
+}
+/** Looks for apps below `root`, nearest first. Folders inside an app already found belong to that app. */
+function findApps(files: RepoFiles, root: string): DetectionReport['apps'] {
+  const dirs = new Set<string>();
+  for (const f of files.list()) {
+    if (!inRoot(f, root)) continue;
+    const parts = f.slice(root ? root.length + 1 : 0).split('/'),
+      name = parts.pop()!;
+    if (parts.length >= 1 && parts.length <= 3 && MARKER.test(name) && !parts.some((p) => NOT_AN_APP.test(p)))
+      dirs.add([...(root ? [root] : []), ...parts].join('/'));
+  }
+  const apps: DetectionReport['apps'] = [];
+  for (const dir of [...dirs].sort((a, b) => a.split('/').length - b.split('/').length || a.localeCompare(b))) {
+    if (apps.length >= 20) break;
+    if (!/^[A-Za-z0-9._\-/@+]+$/.test(dir) || apps.some((a) => dir.startsWith(`${a.path}/`))) continue;
+    const at = (p: string) => `${dir}/${p}`;
+    const c: Ctx = {
+      files,
+      root: dir,
+      has: (p) => files.has(at(p)),
+      read: (p) => files.read(at(p)),
+      note: () => {},
+      warn: () => {},
+    };
+    const d = detectStack(c, [], []),
+      dockerfile = c.read('Dockerfile');
+    if (dockerfile === null && !(d && runnable(d))) continue;
+    const top = dockerfile !== null && needsTopContext(files, dir, dockerfile);
+    apps.push({
+      path: dir,
+      rootDirectory: top ? '' : dir,
+      dockerfilePath: dockerfile === null ? null : top ? at('Dockerfile') : 'Dockerfile',
+      language: d?.language ?? 'Docker',
+      framework: d?.framework ?? null,
+    });
+  }
+  return apps;
+}
 const inRoot = (f: string, root: string) => !root || f.startsWith(`${root}/`);
 
 export function detect(files: RepoFiles, rootDirectory = '', o: BuildOverrides = { builder: 'auto' }): DetectionReport {
@@ -516,18 +595,39 @@ export function detect(files: RepoFiles, rootDirectory = '', o: BuildOverrides =
   const envKeys = [...(envExample ?? '').matchAll(/^\s*([A-Z][A-Z0-9_]*)\s*=/gm)]
     .map((m) => m[1]!)
     .filter((k) => k !== 'PORT');
-  const report = (plan: BuildPlan | null): DetectionReport => ({ plan, evidence, warnings, monorepo, composeServices });
+  const report = (plan: BuildPlan | null, apps: DetectionReport['apps'] = []): DetectionReport => ({
+    plan,
+    evidence,
+    warnings,
+    monorepo,
+    composeServices,
+    apps,
+  });
+  /** Nothing starts in this folder. The apps below it are the answer when there are any. */
+  const nothingHere = (message: string) => {
+    const apps = findApps(files, root);
+    return new DetectionError(
+      apps.length
+        ? `This repository keeps its ${apps.length === 1 ? 'app' : `${apps.length} apps`} in ${apps.length === 1 ? 'a subfolder' : 'subfolders'}. Set the root directory: ${apps
+            .map((a) => a.path)
+            .slice(0, 10)
+            .join(', ')}`
+        : message,
+      report(null, apps),
+    );
+  };
 
   const dockerfilePath = o.dockerfilePath ?? 'Dockerfile';
   const dockerfile = c.read(dockerfilePath);
   if (o.builder === 'dockerfile' && dockerfile === null)
     throw new DetectionError(`${at(dockerfilePath)} was not found`, report(null));
-  let d: Draft | null = null;
-  for (const detector of DETECTORS) if ((d = detector(c))) break;
+  const d = detectStack(c, evidence, warnings);
 
   if (dockerfile !== null && (o.builder === 'dockerfile' || !hasBuildOverrides(o))) {
     c.note(dockerfilePath, 'Dockerfile');
-    const exposed = /^\s*EXPOSE\s+(\d+)/im.exec(dockerfile)?.[1];
+    // Only the last stage becomes the image. Earlier ones often expose a development server.
+    const expose = /^\s*EXPOSE\s+(\d+)/im;
+    const exposed = (expose.exec(dockerfile.split(/^\s*FROM\s/im).at(-1)!) ?? expose.exec(dockerfile))?.[1];
     if (!exposed && !o.port)
       warnings.push(
         'The Dockerfile has no EXPOSE line, so DeployOS passes PORT and assumes the default. Set the port if this is wrong.',
@@ -550,19 +650,12 @@ export function detect(files: RepoFiles, rootDirectory = '', o: BuildOverrides =
       recommended: d?.recommended ?? { cpu: 0.5, memoryMb: 512 },
     });
   }
-  if (!d)
-    throw new DetectionError(
-      'No supported language was found. Check the root directory or add a Dockerfile.',
-      report(null),
-    );
+  if (!d) throw nothingHere('No supported language was found. Check the root directory or add a Dockerfile.');
   for (const k of ['installCommand', 'buildCommand', 'startCommand', 'outputDirectory', 'runtimeVersion'] as const)
     if (o[k] !== undefined) d[k] = o[k] || null;
   if (o.startCommand && d.extra.serve) d.extra.serve = '';
   if (!d.startCommand && d.extra.serve !== 'static')
-    throw new DetectionError(
-      `Could not work out how to start this ${d.language} app. Set a start command.`,
-      report(null),
-    );
+    throw nothingHere(`Could not work out how to start this ${d.language} app. Set a start command.`);
   const { base: _b, frameworkPort, hasLockfile: _h, extra: _e, ...plan } = d;
   const port = o.port ?? frameworkPort ?? 8080;
   return report({

@@ -16,6 +16,8 @@ const worker = z.object({ serverId: id, name: z.string() });
 /** Every event in the system. Payload changes that break consumers need a new version number. */
 export const EVENT_SCHEMAS = {
   'user.created': z.object({ userId: id }),
+  'user.suspended': z.object({ userId: id, reason: z.string() }),
+  'user.reactivated': z.object({ userId: id }),
   'organization.created': z.object({ ...org }),
   'project.created': z.object({ ...org, projectId: id }),
   'repository.connected': z.object({ ...org, repositoryId: id }),
@@ -33,12 +35,15 @@ export const EVENT_SCHEMAS = {
   'container.started': container,
   'container.stopped': container,
   'container.crashed': container,
+  'container.recovered': container,
   'worker.registered': worker,
   'worker.heartbeat': worker,
   'worker.disconnected': worker,
   'domain.verified': z.object({ ...org, domainId: id, hostname: z.string() }),
   'certificate.issued': z.object({ ...org, domainId: id, hostname: z.string(), notAfter: z.string() }),
   'health.check.failed': container,
+  'quota.exceeded': z.object({ ...org, limit: z.string(), used: z.number(), allowed: z.number() }),
+  'plan.changed': z.object({ ...org, planId: z.string(), planName: z.string() }),
   'resource.limit.exceeded': z.object({
     ...org,
     serviceId: id,
@@ -47,6 +52,22 @@ export const EVENT_SCHEMAS = {
     threshold: z.number(),
   }),
 } as const;
+/** Events a person can be told about, and whether email is on unless they turn it off. */
+export const NOTIFIABLE = {
+  'deployment.started': { label: 'Deployment started', email: false },
+  'build.completed': { label: 'Build succeeded', email: false },
+  'build.failed': { label: 'Build failed', email: false },
+  'deployment.completed': { label: 'Deployment is live', email: false },
+  'deployment.failed': { label: 'Deployment failed', email: true },
+  'deployment.rolled_back': { label: 'Rolled back', email: true },
+  'container.crashed': { label: 'App crashed', email: true },
+  'container.recovered': { label: 'App recovered', email: true },
+  'resource.limit.exceeded': { label: 'CPU or memory alert', email: true },
+  'quota.exceeded': { label: 'Plan limit reached', email: true },
+  'domain.verified': { label: 'Domain verified', email: false },
+  'certificate.issued': { label: 'SSL certificate issued', email: false },
+  'plan.changed': { label: 'Plan and billing changes', email: true },
+} as const satisfies Partial<Record<keyof typeof EVENT_SCHEMAS, { label: string; email: boolean }>>;
 export type EventType = keyof typeof EVENT_SCHEMAS;
 export type EventPayload<T extends EventType> = z.infer<(typeof EVENT_SCHEMAS)[T]>;
 export const EVENT_VERSION = 1;

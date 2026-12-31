@@ -1,3 +1,5 @@
+// Tenant keys (organization, project, service, environment) are also tied together by composite foreign keys, which
+// Prisma cannot express next to the plain ones. They are in the multi_tenant migration.
 // Owning module is noted above each group. tests/unit/boundaries.test.ts enforces that only the owner writes.
 generator client {
   provider      = "prisma-client-js"
@@ -87,22 +89,34 @@ enum LogKind {
 
 // ---- identity
 model User {
-  id              String               @id @default(uuid()) @db.Uuid
-  email           String               @unique
-  name            String
-  passwordHash    String?
-  emailVerifiedAt DateTime?            @db.Timestamptz(3)
-  isPlatformAdmin Boolean              @default(false)
-  githubId        String?              @unique
-  githubLogin     String?
-  createdAt       DateTime             @default(now()) @db.Timestamptz(3)
-  updatedAt       DateTime             @updatedAt @db.Timestamptz(3)
-  deletedAt       DateTime?            @db.Timestamptz(3)
-  sessions        Session[]
-  authTokens      AuthToken[]
-  memberships     OrganizationMember[]
-  apiTokens       ApiToken[]
-  notifications   Notification[]
+  id                      String                   @id @default(uuid()) @db.Uuid
+  email                   String                   @unique
+  name                    String
+  passwordHash            String?
+  emailVerifiedAt         DateTime?                @db.Timestamptz(3)
+  isPlatformAdmin         Boolean                  @default(false)
+  /// At most one, enforced by a partial unique index in the migration.
+  isSuperAdmin            Boolean                  @default(false)
+  adminPermissions        String[]                 @default([])
+  githubId                String?                  @unique
+  githubLogin             String?
+  suspendedAt             DateTime?                @db.Timestamptz(3)
+  suspendedReason         String?
+  lastLoginAt             DateTime?                @db.Timestamptz(3)
+  createdAt               DateTime                 @default(now()) @db.Timestamptz(3)
+  updatedAt               DateTime                 @updatedAt @db.Timestamptz(3)
+  deletedAt               DateTime?                @db.Timestamptz(3)
+  sessions                Session[]
+  authTokens              AuthToken[]
+  memberships             OrganizationMember[]
+  apiTokens               ApiToken[]
+  notifications           Notification[]
+  notificationPreferences NotificationPreference[]
+  ownedOrganizations      Organization[]
+  githubAccounts          GithubAccount[]
+  quota                   ResourceQuota?
+
+  @@index([createdAt])
 }
 
 model Session {
@@ -153,23 +167,31 @@ model ApiToken {
 
 // ---- organizations
 model Organization {
-  id           String                 @id @default(uuid()) @db.Uuid
-  name         String
-  slug         String                 @unique
-  createdAt    DateTime               @default(now()) @db.Timestamptz(3)
-  updatedAt    DateTime               @updatedAt @db.Timestamptz(3)
-  deletedAt    DateTime?              @db.Timestamptz(3)
-  members      OrganizationMember[]
-  roles        Role[]
-  invitations  Invitation[]
-  projects     Project[]
-  apiTokens    ApiToken[]
-  connections  RepositoryConnection[]
-  repositories Repository[]
-  subscription Subscription?
-  usage        UsageRecord[]
-  invoices     Invoice[]
-  channels     NotificationChannel[]
+  id              String                 @id @default(uuid()) @db.Uuid
+  name            String
+  slug            String                 @unique
+  /// The account whose limits this organization counts against.
+  ownerId         String?                @db.Uuid
+  owner           User?                  @relation(fields: [ownerId], references: [id], onDelete: SetNull)
+  suspendedAt     DateTime?              @db.Timestamptz(3)
+  suspendedReason String?
+  createdAt       DateTime               @default(now()) @db.Timestamptz(3)
+  updatedAt       DateTime               @updatedAt @db.Timestamptz(3)
+  deletedAt       DateTime?              @db.Timestamptz(3)
+  members         OrganizationMember[]
+  roles           Role[]
+  invitations     Invitation[]
+  projects        Project[]
+  apiTokens       ApiToken[]
+  connections     RepositoryConnection[]
+  repositories    Repository[]
+  subscription    Subscription?
+  usage           UsageRecord[]
+  invoices        Invoice[]
+  channels        NotificationChannel[]
+  quota           ResourceQuota?
+
+  @@index([ownerId])
 }
 
 model Role {
@@ -222,6 +244,7 @@ model Project {
   name           String
   slug           String
   description    String             @default("")
+  createdById    String?            @db.Uuid
   createdAt      DateTime           @default(now()) @db.Timestamptz(3)
   updatedAt      DateTime           @updatedAt @db.Timestamptz(3)
   deletedAt      DateTime?          @db.Timestamptz(3)
@@ -274,6 +297,9 @@ model Service {
   autoDeploy     Boolean         @default(true)
   previews       Boolean         @default(false)
   isPublic       Boolean         @default(true)
+  /// Goes back to the previous version when a new one crashes soon after going live.
+  autoRollback   Boolean         @default(false)
+  createdById    String?         @db.Uuid
   createdAt      DateTime        @default(now()) @db.Timestamptz(3)
   updatedAt      DateTime        @updatedAt @db.Timestamptz(3)
   deletedAt      DateTime?       @db.Timestamptz(3)
@@ -288,18 +314,39 @@ model Service {
 }
 
 // ---- repositories
+/// A GitHub identity a user has proven to own. Tokens are encrypted and used only for that user's connections.
+model GithubAccount {
+  id             String                 @id @default(uuid()) @db.Uuid
+  userId         String                 @db.Uuid
+  user           User                   @relation(fields: [userId], references: [id], onDelete: Cascade)
+  githubId       String
+  login          String
+  accessToken    String?
+  refreshToken   String?
+  tokenExpiresAt DateTime?              @db.Timestamptz(3)
+  createdAt      DateTime               @default(now()) @db.Timestamptz(3)
+  updatedAt      DateTime               @updatedAt @db.Timestamptz(3)
+  connections    RepositoryConnection[]
+
+  @@unique([userId, githubId])
+}
+
+/// A GitHub App installation used by one organization.
 model RepositoryConnection {
-  id             String       @id @default(uuid()) @db.Uuid
-  organizationId String       @db.Uuid
-  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
-  installationId String
-  accountLogin   String
-  suspendedAt    DateTime?    @db.Timestamptz(3)
-  createdAt      DateTime     @default(now()) @db.Timestamptz(3)
-  repositories   Repository[]
+  id              String         @id @default(uuid()) @db.Uuid
+  organizationId  String         @db.Uuid
+  organization    Organization   @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  installationId  String
+  accountLogin    String
+  githubAccountId String?        @db.Uuid
+  githubAccount   GithubAccount? @relation(fields: [githubAccountId], references: [id], onDelete: Cascade)
+  suspendedAt     DateTime?      @db.Timestamptz(3)
+  createdAt       DateTime       @default(now()) @db.Timestamptz(3)
+  repositories    Repository[]
 
   @@unique([organizationId, installationId])
   @@index([installationId])
+  @@index([githubAccountId])
 }
 
 model Repository {
@@ -312,6 +359,8 @@ model Repository {
   cloneUrl       String
   defaultBranch  String
   isPrivate      Boolean
+  /// When off, pushes and pull requests for this repository are ignored.
+  webhookEnabled Boolean              @default(true)
   createdAt      DateTime             @default(now()) @db.Timestamptz(3)
   services       Service[]
 
@@ -393,6 +442,7 @@ model Deployment {
   @@index([organizationId, createdAt])
   @@index([serviceId, environmentId, createdAt])
   @@index([state])
+  @@index([createdAt])
 }
 
 model DeploymentEvent {
@@ -736,11 +786,46 @@ model NotificationChannel {
   createdAt      DateTime     @default(now()) @db.Timestamptz(3)
 }
 
+model NotificationPreference {
+  userId String  @db.Uuid
+  user   User    @relation(fields: [userId], references: [id], onDelete: Cascade)
+  event  String
+  inApp  Boolean
+  email  Boolean
+
+  @@id([userId, event])
+}
+
 // ---- billing
+model Plan {
+  id            String         @id
+  name          String
+  limits        Json
+  priceCents    Int?
+  currency      String         @default("USD")
+  isPublic      Boolean        @default(true)
+  createdAt     DateTime       @default(now()) @db.Timestamptz(3)
+  updatedAt     DateTime       @updatedAt @db.Timestamptz(3)
+  subscriptions Subscription[]
+}
+
+/// Limits set by an administrator for one user or one organization. Missing keys use the plan.
+model ResourceQuota {
+  id             String        @id @default(uuid()) @db.Uuid
+  userId         String?       @unique @db.Uuid
+  user           User?         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  organizationId String?       @unique @db.Uuid
+  organization   Organization? @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  limits         Json
+  updatedById    String?       @db.Uuid
+  updatedAt      DateTime      @updatedAt @db.Timestamptz(3)
+}
+
 model Subscription {
   organizationId String       @id @db.Uuid
   organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
   planId         String       @default("free")
+  plan           Plan         @relation(fields: [planId], references: [id], onDelete: Restrict)
   status         String       @default("ACTIVE")
   provider       String?
   providerRef    String?
@@ -770,7 +855,16 @@ model Invoice {
   issuedAt       DateTime     @db.Timestamptz(3)
 }
 
+// ---- settings
+model PlatformSetting {
+  key         String   @id
+  value       Json
+  updatedById String?  @db.Uuid
+  updatedAt   DateTime @updatedAt @db.Timestamptz(3)
+}
+
 // ---- audit
+/// Append-only. Triggers in the migration refuse updates and deletes.
 model AuditLog {
   id             String   @id @default(uuid()) @db.Uuid
   organizationId String?  @db.Uuid
@@ -785,6 +879,8 @@ model AuditLog {
   createdAt      DateTime @default(now()) @db.Timestamptz(3)
 
   @@index([organizationId, createdAt])
+  @@index([createdAt])
+  @@index([actorId, createdAt])
 }
 
 // ---- events

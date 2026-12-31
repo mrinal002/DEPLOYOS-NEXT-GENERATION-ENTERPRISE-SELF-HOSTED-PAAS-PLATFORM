@@ -16,7 +16,7 @@ import { Billing } from '../billing/billing.js';
 import { Audit, Authenticated, Can, Me, type Actor } from '../core/auth.js';
 import { Config } from '../core/config.js';
 import { AppError, ZBody, ZQuery, conflict, notFound } from '../core/http.js';
-import { Db } from '../core/infra.js';
+import { Db, RedisService } from '../core/infra.js';
 import { Mailer } from '../notifications/mailer.js';
 import { Organizations } from './organizations.service.js';
 
@@ -30,6 +30,7 @@ export class OrganizationsController {
     private mailer: Mailer,
     private config: Config,
     private billing: Billing,
+    private redis: RedisService,
   ) {}
   @Authenticated()
   @Get('organizations')
@@ -117,8 +118,10 @@ export class OrganizationsController {
         where: { organizationId_userId: { organizationId: id, userId } },
         data: { roleId: role.id },
       });
+      await this.orgs.syncOwner(tx, id);
       await this.audit.record(me, 'member.role_changed', 'user', userId, { role: role.name }, tx);
     });
+    this.redis.publish(`kick:${userId}`, {});
   }
   @Can('org.read', 'organization')
   @HttpCode(204)
@@ -133,8 +136,10 @@ export class OrganizationsController {
     await this.db.$transaction(async (tx) => {
       await this.orgs.assertNotLastOwner(tx, id, userId);
       await tx.organizationMember.delete({ where: { organizationId_userId: { organizationId: id, userId } } });
+      await this.orgs.syncOwner(tx, id);
       await this.audit.record(me, 'member.removed', 'user', userId, {}, tx);
     });
+    this.redis.publish(`kick:${userId}`, {});
   }
   @Can('org.read', 'organization')
   @Get('organizations/:id/invitations')
@@ -149,7 +154,7 @@ export class OrganizationsController {
   async invite(@Me() me: Actor, @Param('id') id: string, @ZBody(InviteMember) b: Out<typeof InviteMember>) {
     const role = await this.role(id, b.roleId);
     await this.assertCanGrant(me, id, role.permissions);
-    await this.billing.assertWithin(id, 'members');
+    await this.billing.assertMembers(id);
     if (await this.db.organizationMember.findFirst({ where: { organizationId: id, user: { email: b.email } } }))
       throw conflict('This person is already a member');
     const token = randomToken();
@@ -249,6 +254,11 @@ export class OrganizationsController {
       take: q.limit + 1,
       ...(q.cursor ? { cursor: { id: q.cursor }, skip: 1 } : {}),
     });
-    return { items: items.slice(0, q.limit), nextCursor: items.length > q.limit ? items[q.limit - 1]!.id : null };
+    const page = items
+      .slice(0, q.limit)
+      .map((a) =>
+        a.action.startsWith('admin.') ? { ...a, actorId: null, actorEmail: 'Platform administrator', ip: null } : a,
+      );
+    return { items: page, nextCursor: items.length > q.limit ? items[q.limit - 1]!.id : null };
   }
 }

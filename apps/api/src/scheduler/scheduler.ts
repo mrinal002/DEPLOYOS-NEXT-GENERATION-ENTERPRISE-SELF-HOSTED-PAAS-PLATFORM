@@ -195,10 +195,10 @@ export class Scheduler implements OnApplicationBootstrap, OnApplicationShutdown 
 @Controller('api/v1/admin/events')
 export class EventsController {
   constructor(private db: Db) {}
-  @PlatformAdmin() @Get('dead-letters') list() {
+  @PlatformAdmin('infrastructure.read') @Get('dead-letters') list() {
     return this.db.deadLetterEvent.findMany({ where: { replayedAt: null }, orderBy: { createdAt: 'desc' }, take: 100 });
   }
-  @PlatformAdmin()
+  @PlatformAdmin('infrastructure.manage')
   @HttpCode(200)
   @Post('dead-letters/replay')
   async replay() {

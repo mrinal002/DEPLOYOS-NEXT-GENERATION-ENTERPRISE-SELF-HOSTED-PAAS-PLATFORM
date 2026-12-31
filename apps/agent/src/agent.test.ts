@@ -126,3 +126,22 @@ it('does not follow a repository that redirects elsewhere', async () => {
     Object.assign(config, { GIT_ALLOW_HTTP: 'false' });
   }
 }, 20000);
+describe('submodule addresses', () => {
+  const parent = 'https://github.com/acme/app.git';
+  it.each([
+    ['https://github.com/acme/lib.git', 'https://github.com/acme/lib.git'],
+    ['git@github.com:acme/lib.git', 'https://github.com/acme/lib.git'],
+    ['ssh://git@github.com/acme/lib.git', 'https://github.com/acme/lib.git'],
+    ['../lib.git', 'https://github.com/acme/lib.git'],
+    ['https://evil.example/acme/lib.git', null],
+    ['git@evil.example:acme/lib.git', null],
+    ['http://github.com/acme/lib.git', null],
+    ['https://user:pass@github.com/acme/lib.git', null],
+    ['file:///etc/passwd', null],
+    ['ext::sh -c whoami', null],
+    ['/etc', null],
+    ['../../../../x', null],
+  ])('%s', (raw, want) => {
+    expect(m.repo.submoduleUrl(raw, parent)).toBe(want);
+  });
+});

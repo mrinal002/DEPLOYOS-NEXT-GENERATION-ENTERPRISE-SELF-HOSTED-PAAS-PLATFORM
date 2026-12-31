@@ -64,7 +64,73 @@ export async function branches(git: Git, signal: AbortSignal) {
     names: [...r.stdout.matchAll(/\trefs\/heads\/(.+)$/gm)].map((m) => m[1]!),
   };
 }
-export async function checkout(git: Git, dir: string, signal: AbortSignal, onLine: (l: string) => void) {
+/** Turns a submodule's address into one on the main repository's own host, or null when it is somewhere else. */
+export function submoduleUrl(raw: string, parent: string) {
+  const { origin, host } = new URL(parent);
+  const ssh = /^(?:ssh:\/\/)?git@([\w.-]+)[:/](.+)$/.exec(raw);
+  try {
+    // Relative addresses start from the parent repository, so `../lib.git` is its neighbour.
+    const u = ssh
+      ? new URL(`/${ssh[2]}`, `https://${ssh[1]}`)
+      : new URL(raw, /^\.\.?\//.test(raw) ? `${parent}/` : undefined);
+    if (u.username || u.password || (ssh ? u.host !== host : u.origin !== origin)) return null;
+    return /^(\/[\w.-]+){2,6}$/.test(u.pathname) ? `${origin}${u.pathname}` : null;
+  } catch {
+    return null;
+  }
+}
+const MAX_SUBMODULES = 20,
+  MAX_DEPTH = 3;
+/**
+ * Fetches linked repositories. They are named by the repository's own files, so only its own host is contacted and the
+ * token is never sent. One that cannot be fetched is reported, because many projects build without it.
+ */
+async function submodules(git: Git, dir: string, signal: AbortSignal, onLine: (l: string) => void, depth: number) {
+  const file = insideRepo(dir, '.gitmodules');
+  if (!file || lstatSync(join(dir, '.gitmodules')).isSymbolicLink() || !lstatSync(file).isFile()) return;
+  const o = { cwd: dir, env: gitEnv({ url: git.url, token: null }), signal, timeoutMs: 30000 };
+  const listed = await run(
+    'git',
+    ['config', '--file', file, '--no-includes', '--null', '--get-regexp', '^submodule\\..*\\.(path|url)$'],
+    o,
+  );
+  const found = new Map<string, { path?: string; url?: string }>();
+  for (const entry of listed.stdout.split('\0').filter(Boolean)) {
+    const i = entry.indexOf('\n'),
+      m = /^submodule\.(.*)\.(path|url)$/s.exec(entry.slice(0, i));
+    if (m) found.set(m[1]!, { ...found.get(m[1]!), [m[2]!]: entry.slice(i + 1) });
+  }
+  if (found.size > MAX_SUBMODULES)
+    onLine(`Warning: only the first ${MAX_SUBMODULES} of ${found.size} submodules are used`);
+  for (const { path, url } of [...found.values()].slice(0, MAX_SUBMODULES)) {
+    if (!path || !url || path.startsWith('-')) continue;
+    const skip = (why: string) => onLine(`Warning: submodule ${path} was not fetched: ${why}`);
+    const tree = await run('git', ['ls-tree', '--full-tree', 'HEAD', '--', path], o);
+    const commitSha = /^160000 commit ([0-9a-f]{40,64})\t/.exec(tree.stdout)?.[1];
+    if (!commitSha) continue;
+    const target = insideRepo(dir, path),
+      from = submoduleUrl(url, git.url);
+    if (!target || target !== join(realpathSync(dir), path)) skip('its folder is not a plain folder');
+    else if (!from) skip(`${url.replace(/\/\/[^/@]*@/, '//')} is not on the same Git host as this repository`);
+    else if (depth >= MAX_DEPTH) skip('submodules are nested too deeply');
+    else
+      try {
+        await checkout({ url: from, branch: '', commitSha, token: null }, target, signal, onLine, depth + 1);
+        onLine(`Fetched submodule ${path} (${commitSha.slice(0, 7)})`);
+      } catch (e) {
+        if (signal.aborted) throw e;
+        rmSync(join(target, '.git'), { recursive: true, force: true, maxRetries: 3 });
+        skip((e as Error).message);
+      }
+  }
+}
+export async function checkout(
+  git: Git,
+  dir: string,
+  signal: AbortSignal,
+  onLine: (l: string) => void,
+  depth = 0,
+): Promise<{ sha: string; author: string; message: string }> {
   await mkdir(dir, { recursive: true });
   const env = gitEnv(git),
     o = { cwd: dir, env, signal, timeoutMs: 300000 };
@@ -89,6 +155,7 @@ export async function checkout(git: Git, dir: string, signal: AbortSignal, onLin
     ...o,
     what: 'Could not check out the commit',
   });
+  await submodules(git, dir, signal, onLine, depth);
   if (directorySize(dir) > config.MAX_REPO_MB * 1048576)
     throw new TaskError(`The repository is larger than ${config.MAX_REPO_MB} MB`);
   const [sha, author, ...message] = (

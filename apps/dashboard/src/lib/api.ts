@@ -8,6 +8,8 @@ export class ApiError extends Error {
     super(message);
   }
 }
+/** Set once somebody is signed in. A session that ends later, for example by suspension, leads to the sign-in page. */
+export const signedIn = { value: false };
 let refreshing: Promise<boolean> | null = null;
 /** Parallel requests that hit an expired session share one refresh. */
 const refresh = () =>
@@ -49,6 +51,10 @@ export async function api<T = any>(
   } catch {
     data = undefined;
   }
+  if (signedIn.value && (res.status === 401 || data?.error?.code === 'ACCOUNT_SUSPENDED')) {
+    signedIn.value = false;
+    location.href = `/login?${new URLSearchParams({ next: location.pathname, ...(data?.error?.code === 'ACCOUNT_SUSPENDED' ? { error: data.error.message } : {}) })}`;
+  }
   if (!res.ok)
     throw new ApiError(
       res.status,
@@ -61,6 +67,7 @@ export async function api<T = any>(
 export const get = <T = any>(p: string) => api<T>('GET', p);
 export const post = <T = any>(p: string, b: unknown = {}, h?: Record<string, string>) => api<T>('POST', p, b, h);
 export const patch = <T = any>(p: string, b: unknown) => api<T>('PATCH', p, b);
+export const put = <T = any>(p: string, b: unknown) => api<T>('PUT', p, b);
 export const del = (p: string) => api('DELETE', p);
 export const query = (o: Record<string, unknown>) => {
   const q = new URLSearchParams(

@@ -9,18 +9,26 @@ const TONE: Record<string, string> = {
   SUCCEEDED: 'good',
   ISSUED: 'good',
   VERIFIED: 'good',
+  ENABLED: 'good',
+  CONNECTED: 'good',
+  WORKING: 'good',
   FAILED: 'bad',
   CRASHED: 'bad',
   OFFLINE: 'bad',
   EXPIRED: 'bad',
+  SUSPENDED: 'bad',
+  NEEDS_ATTENTION: 'bad',
   DRAINING: 'warn',
   PENDING: 'warn',
   UNVERIFIED: 'warn',
+  INVITED: 'warn',
+  NEEDS_RECONNECT: 'warn',
+  DISABLED: 'idle',
   STOPPED: 'idle',
   CANCELLED: 'idle',
   NEVER: 'idle',
 };
-const NAME: Record<string, string> = { ACTIVE: 'Live', NEVER: 'Not deployed' };
+const NAME: Record<string, string> = { ACTIVE: 'Live', NEVER: 'Not deployed', ENABLED: 'Active' };
 const tone = computed(() => TONE[p.value] ?? 'busy');
 </script>
 <template>

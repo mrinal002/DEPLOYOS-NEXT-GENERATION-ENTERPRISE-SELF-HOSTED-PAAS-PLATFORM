@@ -53,6 +53,8 @@ export async function startPlatform(env: NodeJS.ProcessEnv = {}) {
           return ['ACTIVE', 'FAILED', 'CANCELLED', 'STOPPED'].includes(x.state) ? x : null;
         },
         timeout,
+        // Many slow builds are watched at once, and polling faster would run into the API's rate limit.
+        REAL_DOCKER ? 1000 : 150,
       ).catch(async (e) => {
         throw new Error(`${e.message}; state is ${(await deployment(id)).state}\n${agent.output.slice(-1500)}`);
       });

@@ -13,10 +13,11 @@ import { emit } from '@deployos/events';
 import { Injectable, type OnModuleInit } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
 import { Billing } from '../billing/billing.js';
-import { Audit, correlationId, type Actor } from '../core/auth.js';
+import { Access, Audit, correlationId, type Actor } from '../core/auth.js';
 import { Config } from '../core/config.js';
-import { conflict, notFound } from '../core/http.js';
+import { AppError, conflict, notFound } from '../core/http.js';
 import { Db, RedisService, Secrets, log } from '../core/infra.js';
+import { Settings } from '../core/settings.js';
 import { Domains } from '../networking/domains.js';
 import { Logs } from '../observability/logs.js';
 import { Variables, type Resolved } from '../variables/variables.js';
@@ -47,6 +48,8 @@ export type CreateInput = {
   idempotencyKey?: string;
   reuse?: Deployment;
 };
+/** A version that crashes this soon after going live is replaced by the one before it, when the service asks for that. */
+const ROLLBACK_WINDOW_MS = 600000;
 const LIVE = ['PENDING', 'STARTING', 'RUNNING', 'CRASHED', 'STOPPING'] as const;
 export const networkName = (environmentId: string) => `deployos-env-${environmentId}`;
 
@@ -64,6 +67,8 @@ export class Deployments implements OnModuleInit {
     private logs: Logs,
     private audit: Audit,
     private tokens: CloneTokens,
+    private access: Access,
+    private settings: Settings,
   ) {}
 
   onModuleInit() {
@@ -341,8 +346,9 @@ export class Deployments implements OnModuleInit {
       include: { project: true },
     });
     const organizationId = service.project.organizationId;
-    await this.billing.assertWithin(organizationId, 'deploymentsPerMonth');
-    if (!input.reuse) await this.billing.assertWithin(organizationId, 'buildMinutesPerMonth');
+    await this.access.requireActive(organizationId);
+    if ((await this.settings.all()).deploymentsPaused)
+      throw new AppError(503, 'DEPLOYMENTS_PAUSED', 'Deployments are paused for maintenance. Try again later.');
     const src = input.reuse;
     const vars = src
       ? await this.env(src)
@@ -364,6 +370,21 @@ export class Deployments implements OnModuleInit {
     const seconds =
       (src ? 0 : this.config.BUILD_TIMEOUT_SECONDS * 2) + config.healthCheck.timeoutSeconds * config.replicas + 900;
     return this.db.$transaction(async (tx) => {
+      const { organization: limits } = await this.billing.reserve(
+        tx,
+        organizationId,
+        {
+          deploymentsPerMonth: 1,
+          containers: config.replicas,
+          totalCpu: config.cpu * config.replicas,
+          totalMemoryMb: config.memoryMb * config.replicas,
+          bandwidthMbPerMonth: 0,
+          ...(src ? {} : { buildMinutesPerMonth: 0 }),
+        },
+        { serviceId: service.id, environmentId: input.environmentId },
+      );
+      // Checked again now that the account is locked. See `halt`.
+      await this.access.requireActive(organizationId, tx);
       await this.lockTarget(tx, service.id);
       if (input.idempotencyKey) {
         const again = await tx.deployment.findUnique({
@@ -398,7 +419,7 @@ export class Deployments implements OnModuleInit {
           createdById: actor?.user.id,
           idempotencyKey: input.idempotencyKey,
           correlationId: correlationId(),
-          deadlineAt: new Date(Date.now() + seconds * 1000),
+          deadlineAt: new Date(Date.now() + Math.min(seconds, limits.deploySeconds) * 1000),
           events: { create: { toState: 'QUEUED' } },
         },
       });
@@ -446,7 +467,7 @@ export class Deployments implements OnModuleInit {
           overrides: config.build,
           imageTag,
           push: !!this.config.REGISTRY_URL,
-          timeoutSeconds: this.config.BUILD_TIMEOUT_SECONDS,
+          timeoutSeconds: Math.max(60, Math.min(this.config.BUILD_TIMEOUT_SECONDS, limits.buildSeconds)),
           env: [],
         },
         { subjectId: id, organizationId, key: `build:${buildId}`, maxAttempts: 2 },
@@ -677,13 +698,73 @@ export class Deployments implements OnModuleInit {
     );
   }
 
-  async cancel(id: string, actor: Actor) {
+  async cancel(id: string, actor: Actor, asAdmin = false) {
     return this.db.$transaction(async (tx) => {
       const d = await this.lock(tx, id);
       if (!isInProgress(d.state)) throw conflict(`This deployment already finished (${d.state.toLowerCase()})`);
-      await this.audit.record(actor, 'deployment.cancelled', 'deployment', id, {}, tx);
-      return this.end(tx, d, 'CANCELLED', `Cancelled by ${actor.user.name}`);
+      if (asAdmin) await this.audit.admin(actor, 'deployment.cancelled', 'deployment', id, {}, d.organizationId, tx);
+      else await this.audit.record(actor, 'deployment.cancelled', 'deployment', id, {}, tx);
+      return this.end(tx, d, 'CANCELLED', `Cancelled by ${asAdmin ? 'a platform administrator' : actor.user.name}`);
     });
+  }
+  /** Ends everything unfinished in these organizations. Running apps stay up unless `stopApps` is set. */
+  async halt(organizationIds: string[], stopApps: boolean, message: string) {
+    // Deployments being created hold their account's lock. Waiting for it means they are all visible below, and any that
+    // take the lock later see the suspension.
+    const owners = await this.db.organization.findMany({
+      where: { id: { in: organizationIds } },
+      select: { id: true, ownerId: true },
+    });
+    for (const account of new Set(owners.map((o) => o.ownerId ?? o.id)))
+      await this.db.$transaction((tx) => this.billing.lock(tx, account), { timeout: 30000 });
+    if (stopApps) {
+      const targets = await this.db.serviceTarget.findMany({
+        where: { service: { project: { organizationId: { in: organizationIds } } } },
+      });
+      for (const t of targets) await this.stopTarget(t.serviceId, t.environmentId, message);
+      return;
+    }
+    const open = await this.db.deployment.findMany({
+      where: {
+        organizationId: { in: organizationIds },
+        state: { notIn: ['ACTIVE', 'FAILED', 'CANCELLED', 'STOPPED'] },
+      },
+      select: { id: true },
+    });
+    for (const d of open)
+      await this.db.$transaction(async (tx) => this.end(tx, await this.lock(tx, d.id), 'CANCELLED', message));
+  }
+  /** Goes back one version when a new one crashes soon after going live and the service has this policy. */
+  private async rollBackCrashed() {
+    const crashed = await this.db.deployment.findMany({
+      where: {
+        state: 'ACTIVE',
+        trigger: { not: 'ROLLBACK' },
+        finishedAt: { gt: new Date(Date.now() - ROLLBACK_WINDOW_MS) },
+        service: { autoRollback: true, deletedAt: null },
+        containers: { some: { OR: [{ status: 'CRASHED' }, { restartCount: { gt: 0 } }] } },
+      },
+      take: 50,
+    });
+    for (const d of crashed) {
+      const previous = await this.db.deployment.findFirst({
+        where: {
+          serviceId: d.serviceId,
+          environmentId: d.environmentId,
+          state: 'STOPPED',
+          number: { lt: d.number },
+          build: { status: 'SUCCEEDED', imageRemovedAt: null },
+        },
+        orderBy: { number: 'desc' },
+      });
+      if (!previous) continue;
+      const newer = { serviceId: d.serviceId, environmentId: d.environmentId, number: { gt: d.number } };
+      if (await this.db.deployment.count({ where: newer })) continue; // someone is already fixing it
+      await this.reuse(previous.id, 'ROLLBACK', null, `auto-rollback:${d.id}`).then(
+        (r) => log.info({ deploymentId: d.id, rollbackId: r.id }, 'rolled back a crashing version'),
+        (e: Error) => log.warn({ err: e.message, deploymentId: d.id }, 'automatic rollback was not possible'),
+      );
+    }
   }
   async restart(serviceId: string, environmentId: string) {
     const t = await this.db.serviceTarget.findUnique({
@@ -736,6 +817,7 @@ export class Deployments implements OnModuleInit {
           );
         })
         .catch((e) => log.error({ err: e, deploymentId: x.id }, 'deadline handling failed'));
+    await this.rollBackCrashed();
   }
   /** Keeps the newest images of each service plus any that are running, and removes the rest. */
   async cleanImages() {

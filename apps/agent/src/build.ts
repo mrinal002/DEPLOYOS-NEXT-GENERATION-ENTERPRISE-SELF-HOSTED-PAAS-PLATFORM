@@ -15,7 +15,10 @@ export const cleanWork = () => rmSync(join(config.DATA_DIR, 'work'), { recursive
 export const shellQuote = (v: string) => `'${v.replace(/'/g, `'\\''`)}'`;
 
 /** BuildKit runs in its own limited container. Build steps run inside it and have no access to the Docker socket. */
-async function ensureBuilder() {
+let preparing: Promise<void> | undefined;
+/** Builds start side by side, but on a new server only one of them may create the builder. */
+const ensureBuilder = () => (preparing ??= createBuilder().finally(() => (preparing = undefined)));
+async function createBuilder() {
   if ((await dockerCli(['buildx', 'inspect', BUILDER], { timeoutMs: 60000 })).code === 0) return;
   const file = join(config.DATA_DIR, 'buildkitd.toml');
   writeFileSync(
@@ -55,13 +58,22 @@ function analyse(repo: string, root: string, overrides: TaskPayload<'image.build
     throw e;
   }
 }
+/** While choosing settings, finding apps in subfolders is an answer rather than an error. */
+export function explore(repo: string, root: string, overrides: TaskPayload<'repo.analyze'>['overrides']) {
+  try {
+    if (!root || insideRepo(repo, root)) return detect(repoFiles(repo), root, overrides);
+  } catch (e) {
+    if (e instanceof DetectionError && e.report.apps.length) return e.report;
+  }
+  return analyse(repo, root, overrides);
+}
 export async function analyzeRepo(p: TaskPayload<'repo.analyze'>, t: TaskContext): Promise<TaskResult<'repo.analyze'>> {
   const dir = workDir(t.id);
   try {
     const remote = await branches(p.git, t.signal);
     const commit = await checkout({ ...p.git, branch: p.git.branch || remote.head }, dir, t.signal, () => {});
     return {
-      report: analyse(dir, p.rootDirectory, p.overrides),
+      report: explore(dir, p.rootDirectory, p.overrides),
       commitSha: commit.sha,
       branches: [remote.head, ...remote.names.filter((n) => n !== remote.head)],
     };

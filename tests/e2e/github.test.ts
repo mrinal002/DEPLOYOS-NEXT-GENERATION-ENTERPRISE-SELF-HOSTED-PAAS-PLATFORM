@@ -39,7 +39,7 @@ it('connects an installation only if the user can access it', async () => {
   const start = `/api/v1/auth/github/install?organizationId=${p.organizationId}`;
   expect((await (await oauth(p.admin, start, '&installation_id=999'))()).headers.get('location')).toContain('error=');
   expect((await (await oauth(p.admin, start, '&installation_id=7'))()).headers.get('location')).toBe(
-    `${p.base}/settings/git`,
+    `${p.base}/github`,
   );
   const [c] = await p.admin.ok('GET', `/organizations/${p.organizationId}/git-connections`);
   expect((await p.admin.ok('GET', `/git-connections/${c.id}/repositories`)).items[0]).toMatchObject({
@@ -108,4 +108,28 @@ it('stops using GitHub access after the app is uninstalled', async () => {
   expect(await p.admin.ok('GET', `/organizations/${p.organizationId}/repositories`)).toEqual([]);
   expect((await p.settled(await p.deploy(serviceId), 'FAILED')).failureReason).toContain('no access');
   expect((await p.edge.get(host)).body).toBe('g2');
+});
+it('fetches submodules from the same host only, and never with the token', async () => {
+  const lib = p.github.commit('acme/lib', { 'version.txt': 'from the submodule' });
+  const secret = p.github.commit('acme/secret-lib', { 'version.txt': 'private' }, { private: true });
+  p.github.commit(
+    'acme/parent',
+    {
+      ...app('p'),
+      'server.js': `const fs = require('fs');\nconst has = (f) => fs.existsSync(f) ? fs.readFileSync(f, 'utf8') : 'missing';\nrequire('http').createServer((q, s) => s.end(['near', 'closed', 'far'].map((d) => has(d + '/version.txt')).join('|'))).listen(process.env.PORT, '0.0.0.0');\n`,
+      '.gitmodules': `[submodule "near"]\n\tpath = near\n\turl = ../lib.git\n[submodule "closed"]\n\tpath = closed\n\turl = ${p.github.base}/acme/secret-lib.git\n[submodule "far"]\n\tpath = far\n\turl = http://169.254.169.254/a/b.git\n`,
+    },
+    { submodules: { near: lib, closed: secret, far: lib } },
+  );
+  const s = await p.service('parent', 'acme/parent');
+  const id = await p.deploy(s.id);
+  await p.settled(id, 'ACTIVE');
+  await until(
+    'the app',
+    async () => (await p.edge.get(await p.host(s.id))).body === 'from the submodule|missing|missing',
+  );
+  const log = await p.logs(id);
+  expect(log).toContain('Fetched submodule near');
+  expect(log).toMatch(/submodule closed was not fetched/);
+  expect(log).toMatch(/submodule far was not fetched: .*not on the same Git host/);
 });

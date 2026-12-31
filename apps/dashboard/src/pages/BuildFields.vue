@@ -19,6 +19,7 @@ export type Form = {
   memoryMb: number;
   autoDeploy: boolean;
   previews: boolean;
+  autoRollback: boolean;
   isPublic: boolean;
 };
 const f = defineModel<Form>({ required: true });
@@ -43,14 +44,24 @@ export const emptyForm = () => ({
   memoryMb: 512,
   autoDeploy: true,
   previews: false,
+  autoRollback: false,
   isPublic: true,
 });
 export const fromService = (s: any) => ({
   ...emptyForm(),
   ...Object.fromEntries(
-    ['branch', 'rootDirectory', 'strategy', 'replicas', 'cpu', 'memoryMb', 'autoDeploy', 'previews', 'isPublic'].map(
-      (k) => [k, s[k]],
-    ),
+    [
+      'branch',
+      'rootDirectory',
+      'strategy',
+      'replicas',
+      'cpu',
+      'memoryMb',
+      'autoDeploy',
+      'previews',
+      'autoRollback',
+      'isPublic',
+    ].map((k) => [k, s[k]]),
   ),
   ...s.build,
   port: s.build.port ?? '',
@@ -77,6 +88,7 @@ export const payload = (f: ReturnType<typeof emptyForm>) => ({
   memoryMb: f.memoryMb,
   autoDeploy: f.autoDeploy,
   previews: f.previews,
+  autoRollback: f.autoRollback,
   isPublic: f.isPublic,
 });
 </script>
@@ -159,6 +171,9 @@ export const payload = (f: ReturnType<typeof emptyForm>) => ({
         ><input v-model="f.autoDeploy" type="checkbox" />Deploy when someone pushes to this branch</label
       ><label class="flex gap-2"
         ><input v-model="f.previews" type="checkbox" />Create a preview for each pull request</label
+      ><label class="flex gap-2"
+        ><input v-model="f.autoRollback" type="checkbox" />Go back to the last version if a new one crashes within 10
+        minutes</label
       >
     </fieldset>
   </div>

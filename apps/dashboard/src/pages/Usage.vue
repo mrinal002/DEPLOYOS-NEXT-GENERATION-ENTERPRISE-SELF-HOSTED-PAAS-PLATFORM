@@ -2,6 +2,7 @@
 import { computed } from 'vue';
 import { date } from '@/lib/format';
 import { useSession } from '@/lib/session';
+import { METERS } from '@/lib/meters';
 import { useGet } from '@/lib/use';
 import Empty from '@/ui/Empty.vue';
 import Load from '@/ui/Load.vue';
@@ -9,14 +10,14 @@ import Meter from '@/ui/Meter.vue';
 const s = useSession(),
   ok = computed(() => s.can('billing.read')),
   q = useGet<any>(() => (ok.value ? `/organizations/${s.org!.id}/billing` : null), 60000),
-  n = (v: number) => Math.round(v).toLocaleString();
+  n = (v: number) => (Math.round((v ?? 0) * 10) / 10).toLocaleString();
 </script>
 <template>
-  <h1 class="mb-6">Billing</h1>
-  <Empty v-if="!ok" title="You cannot see billing">Ask an owner of this organization for access.</Empty>
+  <h1 class="mb-6">Usage and plan</h1>
+  <Empty v-if="!ok" title="You cannot see usage">Ask an owner of this organization for access.</Empty>
   <Load v-else :q="q" v-slot="{ data: d }">
     <section class="panel mb-6 p-5">
-      <h2>{{ d.plans[d.subscription?.planId ?? 'free'].name }} plan</h2>
+      <h2>{{ d.subscription?.plan.name ?? 'Free' }} plan</h2>
       <p class="mt-1 text-ink-2">
         {{
           d.paymentsEnabled
@@ -29,7 +30,13 @@ const s = useSession(),
           v-for="[k, l] in [
             ['deploymentsPerMonth', 'Deployments this month'],
             ['buildMinutesPerMonth', 'Build minutes this month'],
+            ['bandwidthMbPerMonth', 'Bandwidth this month, MB'],
             ['projects', 'Projects'],
+            ['services', 'Services'],
+            ['containers', 'Containers reserved'],
+            ['totalCpu', 'CPU reserved, cores'],
+            ['totalMemoryMb', 'Memory reserved, MB'],
+            ['storageMb', 'Storage reserved, MB'],
             ['members', 'Team members'],
             ['databases', 'Databases'],
           ] as const"
@@ -44,17 +51,9 @@ const s = useSession(),
     <section class="panel mb-6 p-5">
       <h2>Measured this month</h2>
       <dl class="mt-4 grid gap-4 sm:grid-cols-3">
-        <div>
-          <dt class="text-xs text-ink-2">CPU</dt>
-          <dd class="tabular-nums">{{ ((d.usage.metered.cpu_seconds ?? 0) / 3600).toFixed(1) }} core hours</dd>
-        </div>
-        <div>
-          <dt class="text-xs text-ink-2">Memory</dt>
-          <dd class="tabular-nums">{{ ((d.usage.metered.memory_mb_hours ?? 0) / 1024).toFixed(1) }} GB hours</dd>
-        </div>
-        <div>
-          <dt class="text-xs text-ink-2">Storage</dt>
-          <dd class="tabular-nums">{{ ((d.usage.metered.storage_mb_hours ?? 0) / 1024).toFixed(1) }} GB hours</dd>
+        <div v-for="m in METERS" :key="m.key">
+          <dt class="text-xs text-ink-2">{{ m.name }}</dt>
+          <dd class="tabular-nums">{{ m.show(d.usage.metered[m.key] ?? 0) }}</dd>
         </div>
       </dl>
     </section>

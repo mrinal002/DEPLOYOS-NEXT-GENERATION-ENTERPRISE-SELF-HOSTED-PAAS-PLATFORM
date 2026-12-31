@@ -43,7 +43,27 @@ Each folder in `apps/api/src` is a module. The 35 domains of the specification m
 | `notifications`, `billing`, `scheduler` | Notifications, usage, plans, billing, background jobs       |
 | `apps/agent`                            | Build worker, build cache, container and runtime management |
 
+`admin` holds the administrator API. It reads across tenants and changes things only by calling the module that owns them.
+
 Modules share one database but use each other through services and events. API and background work are the same image, chosen with `PROCESS_ROLES`, so they can be scaled apart.
+
+## Tenants
+
+`User → Organization → Project → Service → Deployment`. Every person gets a personal organization, so all resources have an organization, and access is always decided by membership and role. A route names the permission it needs and where the ID comes from; the guard looks up the owner itself. Non-members get 404. Platform administrators are separate from this and use only `/api/v1/admin` and `/api/v1/servers`.
+
+| Specification entity                                                | Model                                                                                                                                    |
+| ------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
+| `users`, `user_sessions`                                            | `User`, `Session`                                                                                                                        |
+| `roles`, `permissions`, `user_roles`                                | `Role` with a permission list, `OrganizationMember.roleId`. For the platform: `User.isSuperAdmin`, `isPlatformAdmin`, `adminPermissions` |
+| `organizations`, `organization_members`, `organization_invitations` | `Organization`, `OrganizationMember`, `Invitation`                                                                                       |
+| `github_accounts`, `github_installations`, `github_repositories`    | `GithubAccount`, `RepositoryConnection`, `Repository`                                                                                    |
+| `github_webhooks`                                                   | `Repository.webhookEnabled`, `WebhookDelivery`                                                                                           |
+| `projects`, `environments`, `services`                              | `Project`, `Environment`, `Service`                                                                                                      |
+| `deployments`, `builds`, `containers`, `domains`                    | `Deployment`, `Build`, `Container`, `Domain`                                                                                             |
+| `environment_variables`                                             | `Variable`, `VariableVersion`                                                                                                            |
+| `resource_quotas`, `usage_records`                                  | `ResourceQuota`, `UsageRecord`                                                                                                           |
+| `subscription_plans`, `subscriptions`                               | `Plan`, `Subscription`                                                                                                                   |
+| `notifications`, `audit_logs`                                       | `Notification`, `NotificationPreference`, `AuditLog`                                                                                     |
 
 ## A deployment
 
