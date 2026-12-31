@@ -255,10 +255,14 @@ describe('secrets and input', () => {
     expect(await s.admin.status('POST', `/organizations/${s.organizationId}/billing/checkout`, { planId: 'pro' })).toBe(
       501,
     );
-    const o = await outsider.ok('POST', '/organizations', { name: 'Tiny' });
-    for (let i = 0; i < 3; i++) await outsider.ok('POST', '/projects', { organizationId: o.id, name: `P${i}` });
-    expect(await outsider.status('POST', '/projects', { organizationId: o.id, name: 'P4' })).toBe(402);
+    const small = await s.user('Small'),
+      o = await small.ok('POST', '/organizations', { name: 'Tiny' });
+    for (let i = 0; i < 3; i++) await small.ok('POST', '/projects', { organizationId: o.id, name: `P${i}` });
+    expect(await small.status('POST', '/projects', { organizationId: o.id, name: 'P4' })).toBe(402);
+    // A second organization does not give the same person a second allowance.
+    const [workspace] = (await small.ok('GET', '/organizations')).filter((x: { id: string }) => x.id !== o.id);
+    expect(await small.status('POST', '/projects', { organizationId: workspace.id, name: 'P4' })).toBe(402);
     await s.admin.ok('PUT', `/admin/organizations/${o.id}/plan`, { planId: 'pro' });
-    expect(await outsider.status('POST', '/projects', { organizationId: o.id, name: 'P4' })).toBe(201);
+    expect(await small.status('POST', '/projects', { organizationId: o.id, name: 'P4' })).toBe(201);
   });
 });

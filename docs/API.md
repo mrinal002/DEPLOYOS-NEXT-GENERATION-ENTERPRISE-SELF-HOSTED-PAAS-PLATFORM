@@ -4,12 +4,15 @@ The running platform serves a browsable reference at `/api/docs` and the OpenAPI
 
 ## Conventions
 
-- **Sign in:** the dashboard uses cookies. Programs use `Authorization: Bearer <token>` with a token from **Settings → API tokens**.
+- **Sign in:** the dashboard uses cookies. Programs use `Authorization: Bearer <token>` with a token from **Account → API tokens**.
 - **Cookie requests that change something** need the header `x-deployos-client: 1`.
 - **Errors:** `{ "error": { "code", "message", "details", "requestId" } }`. A resource you may not see returns 404.
 - **Pages:** lists that can grow return `items` and `nextCursor`; pass it back as `cursor`.
 - **Safe retries:** send `Idempotency-Key` with `POST /deployments`.
-- **Limits:** 429 means too many requests. Wait a minute.
+- **Limits:** 429 means too many requests. Wait a minute. 402 with `PLAN_LIMIT` means a plan or account limit; `details` has `limit`, `allowed` and `used`.
+- **Suspension:** 403 with `ACCOUNT_SUSPENDED` or `ORGANIZATION_SUSPENDED`.
+- **GitHub:** 409 with `GITHUB_RECONNECT` means the person has to connect GitHub again.
+- **Administration:** `/admin` routes and `/servers` need a platform administrator with the matching permission. Being an administrator does not open the normal routes of other people's organizations.
 
 Deploy from a script:
 
@@ -29,7 +32,7 @@ Connect to `wss://deploy.example.com/api/v1/ws` from the dashboard's origin with
 
 Channels are `org:ID`, `service:ID` and `deployment:ID`, up to 50 per connection. Messages look like `{ "channel": "…", "data": { "type": "…" } }`. Send `unsubscribe` to stop. Live messages can be missed while disconnected, so read the current state from the REST API after reconnecting.
 
-## Endpoints (120)
+## Endpoints (182)
 
 ### Authentication
 
@@ -53,6 +56,9 @@ Channels are `org:ID`, `service:ID` and `deployment:ID`, up to 50 per connection
 | `GET`    | `/api/v1/auth/github`          |
 | `GET`    | `/api/v1/auth/github/install`  |
 | `GET`    | `/api/v1/auth/github/callback` |
+| `PATCH`  | `/api/v1/auth/me`              |
+| `POST`   | `/api/v1/auth/password`        |
+| `GET`    | `/api/v1/auth/github/connect`  |
 
 ### Organizations
 
@@ -84,6 +90,8 @@ Channels are `org:ID`, `service:ID` and `deployment:ID`, up to 50 per connection
 | `GET`    | `/api/v1/projects/{id}`               |
 | `PATCH`  | `/api/v1/projects/{id}`               |
 | `POST`   | `/api/v1/projects/{id}/delete`        |
+| `POST`   | `/api/v1/projects/{id}/deploy`        |
+| `POST`   | `/api/v1/stacks`                      |
 | `POST`   | `/api/v1/projects/{id}/environments`  |
 | `DELETE` | `/api/v1/environments/{id}`           |
 | `POST`   | `/api/v1/services`                    |
@@ -106,6 +114,10 @@ Channels are `org:ID`, `service:ID` and `deployment:ID`, up to 50 per connection
 | `POST`   | `/api/v1/repositories/analyze`               |
 | `GET`    | `/api/v1/analyses/{id}`                      |
 | `POST`   | `/api/v1/webhooks/github`                    |
+| `GET`    | `/api/v1/github/accounts`                    |
+| `DELETE` | `/api/v1/github/accounts/{id}`               |
+| `POST`   | `/api/v1/repositories/{id}/webhook`          |
+| `DELETE` | `/api/v1/repositories/{id}/webhook`          |
 
 ### Variables
 
@@ -134,12 +146,13 @@ Channels are `org:ID`, `service:ID` and `deployment:ID`, up to 50 per connection
 
 ### Domains
 
-| Method   | Path                            |
-| -------- | ------------------------------- |
-| `POST`   | `/api/v1/domains`               |
-| `GET`    | `/api/v1/projects/{id}/domains` |
-| `POST`   | `/api/v1/domains/{id}/verify`   |
-| `DELETE` | `/api/v1/domains/{id}`          |
+| Method   | Path                                 |
+| -------- | ------------------------------------ |
+| `POST`   | `/api/v1/domains`                    |
+| `GET`    | `/api/v1/projects/{id}/domains`      |
+| `POST`   | `/api/v1/domains/{id}/verify`        |
+| `DELETE` | `/api/v1/domains/{id}`               |
+| `GET`    | `/api/v1/organizations/{id}/domains` |
 
 ### Databases and volumes
 
@@ -161,6 +174,7 @@ Channels are `org:ID`, `service:ID` and `deployment:ID`, up to 50 per connection
 | `POST` | `/api/v1/volumes/{id}/delete`          |
 | `POST` | `/api/v1/volumes/{id}/backups`         |
 | `POST` | `/api/v1/backups/{id}/restore`         |
+| `GET`  | `/api/v1/organizations/{id}/volumes`   |
 
 ### Servers
 
@@ -204,6 +218,8 @@ Channels are `org:ID`, `service:ID` and `deployment:ID`, up to 50 per connection
 | `GET`    | `/api/v1/organizations/{id}/channels` |
 | `POST`   | `/api/v1/organizations/{id}/channels` |
 | `DELETE` | `/api/v1/channels/{id}`               |
+| `GET`    | `/api/v1/notifications/preferences`   |
+| `PUT`    | `/api/v1/notifications/preferences`   |
 
 ### Billing
 
@@ -212,11 +228,60 @@ Channels are `org:ID`, `service:ID` and `deployment:ID`, up to 50 per connection
 | `GET`  | `/api/v1/organizations/{id}/billing`          |
 | `GET`  | `/api/v1/organizations/{id}/usage`            |
 | `POST` | `/api/v1/organizations/{id}/billing/checkout` |
-| `PUT`  | `/api/v1/admin/organizations/{id}/plan`       |
 
 ### Administration
 
-| Method | Path                                       |
-| ------ | ------------------------------------------ |
-| `GET`  | `/api/v1/admin/events/dead-letters`        |
-| `POST` | `/api/v1/admin/events/dead-letters/replay` |
+| Method   | Path                                         |
+| -------- | -------------------------------------------- |
+| `GET`    | `/api/v1/admin/administrators`               |
+| `PUT`    | `/api/v1/admin/administrators/{id}`          |
+| `DELETE` | `/api/v1/admin/administrators/{id}`          |
+| `POST`   | `/api/v1/admin/administrators/transfer`      |
+| `GET`    | `/api/v1/admin/announcements`                |
+| `POST`   | `/api/v1/admin/announcements`                |
+| `GET`    | `/api/v1/admin/audit`                        |
+| `GET`    | `/api/v1/admin/billing`                      |
+| `GET`    | `/api/v1/admin/builds`                       |
+| `GET`    | `/api/v1/admin/containers`                   |
+| `GET`    | `/api/v1/admin/databases`                    |
+| `POST`   | `/api/v1/admin/databases/{id}/delete`        |
+| `GET`    | `/api/v1/admin/deployments`                  |
+| `POST`   | `/api/v1/admin/deployments/{id}/cancel`      |
+| `GET`    | `/api/v1/admin/domains`                      |
+| `GET`    | `/api/v1/admin/events/dead-letters`          |
+| `POST`   | `/api/v1/admin/events/dead-letters/replay`   |
+| `GET`    | `/api/v1/admin/github-connections`           |
+| `DELETE` | `/api/v1/admin/github-connections/{id}`      |
+| `GET`    | `/api/v1/admin/health`                       |
+| `GET`    | `/api/v1/admin/logs`                         |
+| `GET`    | `/api/v1/admin/organizations`                |
+| `GET`    | `/api/v1/admin/organizations/{id}`           |
+| `POST`   | `/api/v1/admin/organizations/{id}/activate`  |
+| `PUT`    | `/api/v1/admin/organizations/{id}/limits`    |
+| `PUT`    | `/api/v1/admin/organizations/{id}/plan`      |
+| `POST`   | `/api/v1/admin/organizations/{id}/suspend`   |
+| `GET`    | `/api/v1/admin/overview`                     |
+| `GET`    | `/api/v1/admin/plans`                        |
+| `POST`   | `/api/v1/admin/plans`                        |
+| `PUT`    | `/api/v1/admin/plans/{id}`                   |
+| `DELETE` | `/api/v1/admin/plans/{id}`                   |
+| `GET`    | `/api/v1/admin/projects`                     |
+| `POST`   | `/api/v1/admin/projects/{id}/delete`         |
+| `GET`    | `/api/v1/admin/repositories`                 |
+| `POST`   | `/api/v1/admin/services/{id}/stop`           |
+| `GET`    | `/api/v1/admin/settings`                     |
+| `PUT`    | `/api/v1/admin/settings`                     |
+| `GET`    | `/api/v1/admin/storage`                      |
+| `GET`    | `/api/v1/admin/usage`                        |
+| `GET`    | `/api/v1/admin/users`                        |
+| `POST`   | `/api/v1/admin/users`                        |
+| `GET`    | `/api/v1/admin/users/{id}`                   |
+| `PATCH`  | `/api/v1/admin/users/{id}`                   |
+| `POST`   | `/api/v1/admin/users/{id}/activate`          |
+| `POST`   | `/api/v1/admin/users/{id}/delete`            |
+| `PUT`    | `/api/v1/admin/users/{id}/limits`            |
+| `POST`   | `/api/v1/admin/users/{id}/reset-credentials` |
+| `POST`   | `/api/v1/admin/users/{id}/sign-out`          |
+| `POST`   | `/api/v1/admin/users/{id}/suspend`           |
+| `POST`   | `/api/v1/admin/users/{id}/verify`            |
+| `POST`   | `/api/v1/admin/volumes/{id}/delete`          |

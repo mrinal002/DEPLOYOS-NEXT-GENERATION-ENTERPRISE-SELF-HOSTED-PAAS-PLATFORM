@@ -18,9 +18,8 @@ const seconds = (n: number | null) => (n === null ? '–' : duration(n * 1000));
   <h1 class="mb-6">Overview</h1>
   <Load :q="o" v-slot="{ data: d }">
     <Empty v-if="!d.projects" title="Deploy your first app"
-      >Create a project, point it at a Git repository, and DeployOS builds and runs it.<template #action
-        ><Btn to="/projects" kind="primary">Create a project</Btn></template
-      ></Empty
+      >Choose a repository from GitHub. DeployOS detects the framework, builds it, and gives it a public
+      address.<template #action><Btn to="/new" kind="primary">Deploy from GitHub</Btn></template></Empty
     >
     <template v-else>
       <div v-if="d.crashed.length" role="alert" class="mb-6 rounded-lg border border-[var(--bad-dot)] p-4">

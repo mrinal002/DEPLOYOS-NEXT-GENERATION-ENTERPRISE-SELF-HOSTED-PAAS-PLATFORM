@@ -1,11 +1,13 @@
 import {
   assertTransition,
   canTransition,
+  fillStack,
   isInProgress,
   type BuildOverrides,
   type BuildPlan,
   type DeploymentState,
   type HealthCheck,
+  type ServiceStack,
   type TaskPayload,
 } from '@deployos/contracts';
 import type { AgentTask, Container, Deployment, Prisma, Strategy, Trigger, Tx } from '@deployos/database';
@@ -13,10 +15,11 @@ import { emit } from '@deployos/events';
 import { Injectable, type OnModuleInit } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
 import { Billing } from '../billing/billing.js';
-import { Audit, correlationId, type Actor } from '../core/auth.js';
+import { Access, Audit, correlationId, type Actor } from '../core/auth.js';
 import { Config } from '../core/config.js';
-import { conflict, notFound } from '../core/http.js';
+import { AppError, conflict, notFound } from '../core/http.js';
 import { Db, RedisService, Secrets, log } from '../core/infra.js';
+import { Settings } from '../core/settings.js';
 import { Domains } from '../networking/domains.js';
 import { Logs } from '../observability/logs.js';
 import { Variables, type Resolved } from '../variables/variables.js';
@@ -35,6 +38,7 @@ type Snapshot = {
   memoryMb: number;
   isPublic: boolean;
   slug: string;
+  stack?: ServiceStack | null;
 };
 export type CreateInput = {
   serviceId: string;
@@ -47,7 +51,12 @@ export type CreateInput = {
   idempotencyKey?: string;
   reuse?: Deployment;
 };
+/** A version that crashes this soon after going live is replaced by the one before it, when the service asks for that. */
+const ROLLBACK_WINDOW_MS = 600000;
 const LIVE = ['PENDING', 'STARTING', 'RUNNING', 'CRASHED', 'STOPPING'] as const;
+/** Zero for a Compose service that says nothing about a port, so it is not checked on one that was only assumed. */
+const containerPort = (cfg: Snapshot, plan: BuildPlan) =>
+  cfg.stack && !cfg.isPublic && (cfg.stack.portless || cfg.stack.once || plan.portSource === 'default') ? 0 : plan.port;
 export const networkName = (environmentId: string) => `deployos-env-${environmentId}`;
 
 @Injectable()
@@ -64,16 +73,20 @@ export class Deployments implements OnModuleInit {
     private logs: Logs,
     private audit: Audit,
     private tokens: CloneTokens,
+    private access: Access,
+    private settings: Settings,
   ) {}
 
   onModuleInit() {
     this.tasks.register('image.build', {
       hydrate: async (task, p) => {
         const d = await this.db.deployment.findUniqueOrThrow({ where: { id: task.subjectId } });
+        const env = await this.env(d);
         return {
           ...p,
           git: { ...p.git, token: await this.tokens.forUrl(d.organizationId, p.git.url) },
-          env: await this.env(d),
+          env,
+          stack: p.stack && fillStack(p.stack, Object.fromEntries(env.map((v) => [v.key, v.value]))),
         };
       },
       onLease: async (tx, task, server) => {
@@ -161,6 +174,7 @@ export class Deployments implements OnModuleInit {
         const own = Object.fromEntries(vars.map((v) => [v.key, v.value]));
         return {
           ...p,
+          stack: p.stack && fillStack(p.stack, own),
           secretKeys: vars.filter((v) => v.secret).map((v) => v.key),
           env: {
             PORT: String(p.port),
@@ -341,8 +355,9 @@ export class Deployments implements OnModuleInit {
       include: { project: true },
     });
     const organizationId = service.project.organizationId;
-    await this.billing.assertWithin(organizationId, 'deploymentsPerMonth');
-    if (!input.reuse) await this.billing.assertWithin(organizationId, 'buildMinutesPerMonth');
+    await this.access.requireActive(organizationId);
+    if ((await this.settings.all()).deploymentsPaused)
+      throw new AppError(503, 'DEPLOYMENTS_PAUSED', 'Deployments are paused for maintenance. Try again later.');
     const src = input.reuse;
     const vars = src
       ? await this.env(src)
@@ -359,11 +374,30 @@ export class Deployments implements OnModuleInit {
           memoryMb: service.memoryMb,
           isPublic: service.isPublic,
           slug: service.slug,
+          stack: service.stack as ServiceStack | null,
         };
     const id = randomUUID();
     const seconds =
-      (src ? 0 : this.config.BUILD_TIMEOUT_SECONDS * 2) + config.healthCheck.timeoutSeconds * config.replicas + 900;
+      (src ? 0 : this.config.BUILD_TIMEOUT_SECONDS * 2) +
+      config.healthCheck.timeoutSeconds * config.replicas +
+      900 +
+      (config.stack?.dependsOn.length ? this.config.BUILD_TIMEOUT_SECONDS * 2 : 0);
     return this.db.$transaction(async (tx) => {
+      const { organization: limits } = await this.billing.reserve(
+        tx,
+        organizationId,
+        {
+          deploymentsPerMonth: 1,
+          containers: config.replicas,
+          totalCpu: config.cpu * config.replicas,
+          totalMemoryMb: config.memoryMb * config.replicas,
+          bandwidthMbPerMonth: 0,
+          ...(src ? {} : { buildMinutesPerMonth: 0 }),
+        },
+        { serviceId: service.id, environmentId: input.environmentId },
+      );
+      // Checked again now that the account is locked. See `halt`.
+      await this.access.requireActive(organizationId, tx);
       await this.lockTarget(tx, service.id);
       if (input.idempotencyKey) {
         const again = await tx.deployment.findUnique({
@@ -398,7 +432,7 @@ export class Deployments implements OnModuleInit {
           createdById: actor?.user.id,
           idempotencyKey: input.idempotencyKey,
           correlationId: correlationId(),
-          deadlineAt: new Date(Date.now() + seconds * 1000),
+          deadlineAt: new Date(Date.now() + Math.min(seconds, limits.deploySeconds) * 1000),
           events: { create: { toState: 'QUEUED' } },
         },
       });
@@ -446,8 +480,9 @@ export class Deployments implements OnModuleInit {
           overrides: config.build,
           imageTag,
           push: !!this.config.REGISTRY_URL,
-          timeoutSeconds: this.config.BUILD_TIMEOUT_SECONDS,
+          timeoutSeconds: Math.max(60, Math.min(this.config.BUILD_TIMEOUT_SECONDS, limits.buildSeconds)),
           env: [],
+          stack: config.stack ?? null,
         },
         { subjectId: id, organizationId, key: `build:${buildId}`, maxAttempts: 2 },
       );
@@ -476,7 +511,10 @@ export class Deployments implements OnModuleInit {
     const build = await tx.build.findUniqueOrThrow({ where: { id: d.buildId! } });
     const volume = await tx.volume.findFirst({ where: { serviceId: d.serviceId, environmentId: d.environmentId } });
     // Without a registry the image exists only on the server that built it.
-    const pinned = volume?.serverId ?? (this.config.REGISTRY_URL ? null : build.serverId);
+    const pinned =
+      volume?.serverId ??
+      (this.config.REGISTRY_URL ? (await this.sharedVolumes(tx, d)).serverId : null) ??
+      (this.config.REGISTRY_URL ? null : build.serverId);
     const servers = await tx.server.findMany({
       where: { status: 'ONLINE', draining: false, roles: { has: 'runtime' }, ...(pinned ? { id: pinned } : {}) },
       include: {
@@ -529,6 +567,11 @@ export class Deployments implements OnModuleInit {
     if (!isInProgress(d.state)) return d;
     const mine = await tx.container.findMany({ where: { deploymentId: d.id }, orderBy: { replica: 'asc' } });
     const old = await this.previous(tx, d);
+    if (mine.every((c) => c.status === 'PENDING')) {
+      const wait = await this.waitsFor(tx, d);
+      if (wait?.failed) return this.end(tx, d, 'FAILED', `Not started, because ${wait.name} is not running`);
+      if (wait) return d; // tried again by the reconciler
+    }
     if (d.strategy === 'RECREATE') {
       for (const c of old.filter((x) => ['RUNNING', 'CRASHED', 'STARTING'].includes(x.status)))
         await this.stopContainer(tx, d, c, 0, false);
@@ -548,6 +591,42 @@ export class Deployments implements OnModuleInit {
     for (const c of waiting) await this.startContainer(tx, d, c);
     return d;
   }
+  /** A service this one needs that has never been live here. Later updates do not wait, because the old version runs. */
+  private async waitsFor(tx: Tx, d: Deployment) {
+    const needs = (d.config as Snapshot).stack?.dependsOn ?? [];
+    if (!needs.length) return null;
+    const where = { environmentId: d.environmentId };
+    const services = await tx.service.findMany({
+      where: { projectId: d.projectId, slug: { in: needs }, deletedAt: null },
+      include: { targets: { where }, deployments: { where, orderBy: { number: 'desc' }, take: 1 } },
+    });
+    // A job such as a migration runs again with every update, and the new version may need what it does.
+    const again = (s: (typeof services)[number]) => {
+      const last = s.deployments[0]!;
+      return (
+        !!(s.stack as ServiceStack | null)?.once &&
+        (isInProgress(last.state) || (last.state === 'FAILED' && !!last.finishedAt && last.finishedAt > d.createdAt))
+      );
+    };
+    const missing = services
+      .filter(
+        (s) =>
+          s.deployments[0] && s.deployments[0].state !== 'STOPPED' && (!s.targets[0]?.activeDeploymentId || again(s)),
+      )
+      .map((s) => ({ name: s.name, failed: !isInProgress(s.deployments[0]!.state) }));
+    return missing.find((m) => m.failed) ?? missing[0] ?? null;
+  }
+  private async startWaiting() {
+    const waiting = await this.db.deployment.findMany({
+      where: { state: 'STARTING', containers: { every: { status: 'PENDING' } } },
+      select: { id: true },
+      take: 100,
+    });
+    for (const w of waiting)
+      await this.db
+        .$transaction(async (tx) => this.advance(tx, await this.lock(tx, w.id)))
+        .catch((e) => log.error({ err: e, deploymentId: w.id }, 'could not continue a waiting deployment'));
+  }
   private async previous(tx: Tx, d: Deployment) {
     const t = await tx.serviceTarget.findUnique({
       where: { serviceId_environmentId: { serviceId: d.serviceId, environmentId: d.environmentId } },
@@ -556,6 +635,25 @@ export class Deployments implements OnModuleInit {
       ? tx.container.findMany({ where: { deploymentId: t.activeDeploymentId }, orderBy: { replica: 'asc' } })
       : [];
   }
+  private async sharedVolumes(tx: Tx, d: Deployment) {
+    const wanted = (d.config as Snapshot).stack?.shared ?? [];
+    const volumes = wanted.length
+      ? await tx.volume.findMany({
+          where: {
+            projectId: d.projectId,
+            environmentId: d.environmentId,
+            name: { in: wanted.map((w) => w.name) },
+          },
+        })
+      : [];
+    return {
+      serverId: volumes[0]?.serverId ?? null,
+      mounts: wanted.flatMap((w) => {
+        const v = volumes.find((x) => x.name === w.name);
+        return v ? [{ volumeName: v.dockerName, path: w.path }] : [];
+      }),
+    };
+  }
   private async startContainer(tx: Tx, d: Deployment, c: Container) {
     const cfg = d.config as Snapshot;
     const build = await tx.build.findUniqueOrThrow({ where: { id: d.buildId! } });
@@ -563,6 +661,7 @@ export class Deployments implements OnModuleInit {
     const volumes = await tx.volume.findMany({
       where: { serviceId: d.serviceId, environmentId: d.environmentId, mountPath: { not: null } },
     });
+    const shared = await this.sharedVolumes(tx, d);
     const payload: TaskPayload<'container.start'> = {
       containerId: c.id,
       name: c.name,
@@ -570,12 +669,13 @@ export class Deployments implements OnModuleInit {
       pull: !!this.config.REGISTRY_URL,
       networkName: networkName(d.environmentId),
       alias: cfg.slug,
-      port: plan.port,
+      stack: cfg.stack ?? null,
+      port: containerPort(cfg, plan),
       publish: cfg.isPublic,
       cpu: cfg.cpu,
       memoryMb: cfg.memoryMb,
       startCommand: plan.dockerfilePath ? (cfg.build.startCommand ?? null) : null,
-      mounts: volumes.map((v) => ({ volumeName: v.dockerName, path: v.mountPath! })),
+      mounts: [...volumes.map((v) => ({ volumeName: v.dockerName, path: v.mountPath! })), ...shared.mounts],
       healthCheck: { ...cfg.healthCheck, path: cfg.healthCheck.path ?? plan.healthCheckPath },
       labels: {
         'deployos.managed': 'true',
@@ -670,20 +770,81 @@ export class Deployments implements OnModuleInit {
       'container.restart',
       {
         name: c.name,
-        port: plan.port,
+        port: containerPort(cfg, plan),
         healthCheck: { ...cfg.healthCheck, path: cfg.healthCheck.path ?? plan.healthCheckPath },
+        ownHealth: !!cfg.stack?.healthCommand,
       },
       { subjectId: c.id, organizationId: d.organizationId, serverId: c.serverId, key, maxAttempts: 2 },
     );
   }
 
-  async cancel(id: string, actor: Actor) {
+  async cancel(id: string, actor: Actor, asAdmin = false) {
     return this.db.$transaction(async (tx) => {
       const d = await this.lock(tx, id);
       if (!isInProgress(d.state)) throw conflict(`This deployment already finished (${d.state.toLowerCase()})`);
-      await this.audit.record(actor, 'deployment.cancelled', 'deployment', id, {}, tx);
-      return this.end(tx, d, 'CANCELLED', `Cancelled by ${actor.user.name}`);
+      if (asAdmin) await this.audit.admin(actor, 'deployment.cancelled', 'deployment', id, {}, d.organizationId, tx);
+      else await this.audit.record(actor, 'deployment.cancelled', 'deployment', id, {}, tx);
+      return this.end(tx, d, 'CANCELLED', `Cancelled by ${asAdmin ? 'a platform administrator' : actor.user.name}`);
     });
+  }
+  /** Ends everything unfinished in these organizations. Running apps stay up unless `stopApps` is set. */
+  async halt(organizationIds: string[], stopApps: boolean, message: string) {
+    // Deployments being created hold their account's lock. Waiting for it means they are all visible below, and any that
+    // take the lock later see the suspension.
+    const owners = await this.db.organization.findMany({
+      where: { id: { in: organizationIds } },
+      select: { id: true, ownerId: true },
+    });
+    for (const account of new Set(owners.map((o) => o.ownerId ?? o.id)))
+      await this.db.$transaction((tx) => this.billing.lock(tx, account), { timeout: 30000 });
+    if (stopApps) {
+      const targets = await this.db.serviceTarget.findMany({
+        where: { service: { project: { organizationId: { in: organizationIds } } } },
+      });
+      for (const t of targets) await this.stopTarget(t.serviceId, t.environmentId, message);
+      return;
+    }
+    const open = await this.db.deployment.findMany({
+      where: {
+        organizationId: { in: organizationIds },
+        state: { notIn: ['ACTIVE', 'FAILED', 'CANCELLED', 'STOPPED'] },
+      },
+      select: { id: true },
+    });
+    for (const d of open)
+      await this.db.$transaction(async (tx) => this.end(tx, await this.lock(tx, d.id), 'CANCELLED', message));
+  }
+  /** Goes back one version when a new one crashes soon after going live and the service has this policy. */
+  private async rollBackCrashed() {
+    const crashed = await this.db.deployment.findMany({
+      where: {
+        state: 'ACTIVE',
+        trigger: { not: 'ROLLBACK' },
+        finishedAt: { gt: new Date(Date.now() - ROLLBACK_WINDOW_MS) },
+        service: { autoRollback: true, deletedAt: null },
+        containers: { some: { OR: [{ status: 'CRASHED' }, { restartCount: { gt: 0 } }] } },
+      },
+      take: 50,
+    });
+    for (const d of crashed) {
+      const previous = await this.db.deployment.findFirst({
+        where: {
+          serviceId: d.serviceId,
+          environmentId: d.environmentId,
+          state: 'STOPPED',
+          number: { lt: d.number },
+          build: { status: 'SUCCEEDED', imageRemovedAt: null },
+        },
+        orderBy: { number: 'desc' },
+      });
+      if (!previous) continue;
+      const newer = { serviceId: d.serviceId, environmentId: d.environmentId, number: { gt: d.number } };
+      if (await this.db.deployment.count({ where: newer })) continue; // someone is already fixing it
+      await this.reuse(previous.id, 'ROLLBACK', null, `auto-rollback:${d.id}`).then(
+        (r) => log.info({ deploymentId: d.id, rollbackId: r.id }, 'rolled back a crashing version'),
+        (e: Error) => log.warn({ err: e.message, deploymentId: d.id }, 'automatic rollback was not possible'),
+      );
+    }
   }
   async restart(serviceId: string, environmentId: string) {
     const t = await this.db.serviceTarget.findUnique({
@@ -736,6 +897,8 @@ export class Deployments implements OnModuleInit {
           );
         })
         .catch((e) => log.error({ err: e, deploymentId: x.id }, 'deadline handling failed'));
+    await this.startWaiting();
+    await this.rollBackCrashed();
   }
   /** Keeps the newest images of each service plus any that are running, and removes the rest. */
   async cleanImages() {

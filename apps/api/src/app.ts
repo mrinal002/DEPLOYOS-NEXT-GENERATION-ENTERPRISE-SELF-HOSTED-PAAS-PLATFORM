@@ -3,11 +3,15 @@ import { APP_FILTER, APP_GUARD } from '@nestjs/core';
 import { ApiExcludeController } from '@nestjs/swagger';
 import type { Response } from 'express';
 import { safeEqual } from '@deployos/security';
+import { AdminPlatformController } from './admin/platform.js';
+import { AdminResourcesController } from './admin/resources.js';
+import { AdminUsersController } from './admin/users.js';
 import { Billing, BillingController } from './billing/billing.js';
 import { Access, Audit, AuthGuard, Public, RateLimit } from './core/auth.js';
 import { Config } from './core/config.js';
 import { AppError, ErrorFilter, metricsRegistry } from './core/http.js';
 import { Db, RedisService, Secrets } from './core/infra.js';
+import { Settings } from './core/settings.js';
 import { Data, DataController } from './data/data.js';
 import { Objects } from './data/objects.js';
 import { DeploymentsController } from './deployments/deployments.controller.js';
@@ -25,7 +29,9 @@ import { OrganizationsController } from './organizations/organizations.controlle
 import { Organizations } from './organizations/organizations.service.js';
 import { ProjectsController } from './projects/projects.controller.js';
 import { Projects } from './projects/projects.service.js';
+import { Stacks, StacksController } from './projects/stacks.js';
 import { CloneTokens } from './repositories/clone-tokens.js';
+import { GithubAccounts } from './repositories/github-accounts.js';
 import { GithubApi } from './repositories/github-api.js';
 import { Repositories, RepositoriesController, Webhooks } from './repositories/repositories.js';
 import { EventsController, Scheduler } from './scheduler/scheduler.js';
@@ -75,6 +81,7 @@ class HealthController {
     AuthController,
     OrganizationsController,
     ProjectsController,
+    StacksController,
     RepositoriesController,
     VariablesController,
     DeploymentsController,
@@ -86,12 +93,16 @@ class HealthController {
     NotificationsController,
     BillingController,
     EventsController,
+    AdminUsersController,
+    AdminResourcesController,
+    AdminPlatformController,
   ],
   providers: [
     { provide: Config, useFactory: () => new Config() },
     Db,
     RedisService,
     Secrets,
+    Settings,
     Access,
     Audit,
     AuthGuard,
@@ -100,6 +111,7 @@ class HealthController {
     Billing,
     Mailer,
     GithubApi,
+    GithubAccounts,
     CloneTokens,
     Organizations,
     Identity,
@@ -113,6 +125,7 @@ class HealthController {
     Webhooks,
     Objects,
     Data,
+    Stacks,
     Servers,
     AgentGuard,
     Observability,

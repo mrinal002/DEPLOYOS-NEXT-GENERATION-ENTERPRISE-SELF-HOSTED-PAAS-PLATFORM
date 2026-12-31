@@ -17,7 +17,7 @@ import {
 } from '@nestjs/common';
 import { ApiTags } from '@nestjs/swagger';
 import { randomUUID } from 'node:crypto';
-import { Audit, Can, Me, Public, RateLimit, correlationId, type Actor } from '../core/auth.js';
+import { Audit, Authenticated, Can, Me, Public, RateLimit, correlationId, type Actor } from '../core/auth.js';
 import { Config } from '../core/config.js';
 import { AppError, ZBody, conflict, invalid, notFound, type AppRequest } from '../core/http.js';
 import { Db, log } from '../core/infra.js';
@@ -25,7 +25,8 @@ import { Deployments } from '../deployments/deployments.service.js';
 import { AgentTasks } from '../infrastructure/tasks.js';
 import { Projects } from '../projects/projects.service.js';
 import { CloneTokens } from './clone-tokens.js';
-import { GithubApi } from './github-api.js';
+import { GithubAccounts } from './github-accounts.js';
+import { GithubApi, type GithubRepo } from './github-api.js';
 
 @Injectable()
 export class Repositories implements OnModuleInit {
@@ -60,6 +61,7 @@ export class Repositories implements OnModuleInit {
       },
     });
   }
+  disconnect = (id: string) => this.db.repositoryConnection.delete({ where: { id } });
   /** Accepts a URL or a connected repository and returns a validated clone URL. */
   async resolve(organizationId: string, url: string, repositoryId?: string) {
     if (repositoryId) {
@@ -115,7 +117,12 @@ type Pull = {
   repository: { full_name: string };
   installation?: { id: number };
 };
-type InstallationEvent = { action: string; installation: { id: number } };
+type InstallationEvent = {
+  action: string;
+  installation: { id: number };
+  repositories_removed?: { full_name: string }[];
+};
+type AuthorizationEvent = { action: string; sender: { id: number } };
 
 @Injectable()
 export class Webhooks {
@@ -123,9 +130,10 @@ export class Webhooks {
     private db: Db,
     private deployments: Deployments,
     private projects: Projects,
+    private accounts: GithubAccounts,
   ) {}
   /** GitHub redelivers after errors. A delivery that finished is ignored; one that failed part-way runs again safely. */
-  async handle(deliveryId: string, event: string, body: Push | Pull | InstallationEvent) {
+  async handle(deliveryId: string, event: string, body: Push | Pull | InstallationEvent | AuthorizationEvent) {
     const action = 'action' in body ? body.action : null;
     const repository = 'repository' in body ? body.repository.full_name : null;
     await this.db.webhookDelivery.createMany({
@@ -140,6 +148,9 @@ export class Webhooks {
         : event === 'pull_request'
           ? await this.pull(deliveryId, body as Pull)
           : [];
+    if (event === 'github_app_authorization' && action === 'revoked')
+      await this.accounts.revoked(String((body as AuthorizationEvent).sender.id));
+    if (event === 'installation_repositories') await this.withdrawn(body as InstallationEvent);
     if (event === 'installation') await this.installation(body as InstallationEvent);
     await this.db.webhookDelivery.update({ where: { id: deliveryId }, data: { result: 'processed' } });
     return { duplicate: false, deployments: ids };
@@ -150,7 +161,11 @@ export class Webhooks {
       where: {
         deletedAt: null,
         project: { deletedAt: null },
-        repository: { fullName, connection: { installationId: String(installationId ?? ''), suspendedAt: null } },
+        repository: {
+          fullName,
+          webhookEnabled: true,
+          connection: { installationId: String(installationId ?? ''), suspendedAt: null },
+        },
         ...extra,
       },
     });
@@ -219,6 +234,15 @@ export class Webhooks {
       return null;
     }
   }
+  /** The owner took repositories away from the app, so nobody may keep using them through it. */
+  private async withdrawn(p: InstallationEvent) {
+    await this.db.repository.deleteMany({
+      where: {
+        fullName: { in: (p.repositories_removed ?? []).map((r) => r.full_name) },
+        connection: { installationId: String(p.installation.id) },
+      },
+    });
+  }
   private async installation(p: InstallationEvent) {
     const where = { installationId: String(p.installation.id) };
     if (p.action === 'deleted') await this.db.repositoryConnection.deleteMany({ where });
@@ -240,6 +264,7 @@ export class RepositoriesController {
     private audit: Audit,
     private webhooks: Webhooks,
     private config: Config,
+    private accounts: GithubAccounts,
   ) {}
   @Can('project.read', 'organization')
   @Get('organizations/:id/repositories')
@@ -249,25 +274,88 @@ export class RepositoriesController {
   @Can('project.read', 'organization')
   @Get('organizations/:id/git-connections')
   connections(@Param('id') id: string) {
-    return this.db.repositoryConnection.findMany({
-      where: { organizationId: id },
-      select: {
-        id: true,
-        accountLogin: true,
-        suspendedAt: true,
-        createdAt: true,
-        _count: { select: { repositories: true } },
-      },
-    });
+    return this.db.repositoryConnection
+      .findMany({
+        where: { organizationId: id },
+        select: {
+          id: true,
+          accountLogin: true,
+          suspendedAt: true,
+          createdAt: true,
+          githubAccount: {
+            select: {
+              login: true,
+              accessToken: true,
+              user: {
+                select: {
+                  id: true,
+                  name: true,
+                  memberships: { where: { organizationId: id }, select: { userId: true } },
+                },
+              },
+            },
+          },
+          _count: { select: { repositories: true } },
+        },
+        orderBy: { createdAt: 'asc' },
+      })
+      .then((rows) =>
+        rows.map(({ githubAccount: a, ...c }) => ({
+          ...c,
+          connectedBy: a?.user.memberships.length ? { id: a.user.id, name: a.user.name, login: a.login } : null,
+          needsReconnect: !a?.accessToken || !a.user.memberships.length,
+        })),
+      );
+  }
+  @Authenticated()
+  @Get('github/accounts')
+  async githubAccounts(@Me() me: Actor) {
+    return (
+      await this.db.githubAccount.findMany({
+        where: { userId: me.user.id },
+        select: {
+          id: true,
+          login: true,
+          createdAt: true,
+          accessToken: true,
+          connections: {
+            select: { id: true, accountLogin: true, organization: { select: { id: true, name: true } } },
+          },
+        },
+        orderBy: { createdAt: 'asc' },
+      })
+    ).map(({ accessToken, ...a }) => ({ ...a, needsReconnect: !accessToken }));
+  }
+  @Authenticated()
+  @HttpCode(204)
+  @Delete('github/accounts/:id')
+  async disconnectAccount(@Me() me: Actor, @Param('id') id: string) {
+    const a = await this.db.githubAccount.findFirst({ where: { id, userId: me.user.id } }).catch(() => null);
+    if (!a) throw notFound('GitHub account');
+    await this.accounts.disconnect(id);
+    await this.audit.record(me, 'github.account_disconnected', 'githubAccount', id, { login: a.login });
   }
   @Can('repository.manage', 'connection')
   @Get('git-connections/:id/repositories')
-  async available(@Param('id') id: string, @Query('page') page?: string) {
+  async available(@Param('id') id: string, @Query('page') page?: string, @Query('q') q?: string) {
     const c = await this.db.repositoryConnection.findUniqueOrThrow({ where: { id } });
-    const r = await this.github.installationRepos(c.installationId, Math.max(1, Math.min(50, Number(page) || 1)));
+    const search = String(q ?? '').toLowerCase();
+    const found = await this.accounts.as(c, async (token) => {
+      const read = (n: number) => this.github.userRepos(token, c.installationId, n);
+      if (!search) return read(Math.max(1, Math.min(50, Number(page) || 1)));
+      // GitHub cannot search within an installation, so read up to 1,000 repositories and filter them here.
+      const items: GithubRepo[] = [];
+      for (let n = 1; n <= 10; n++) {
+        const r = await read(n);
+        items.push(...r.items);
+        if (r.items.length < 100) break;
+      }
+      const match = items.filter((x) => x.full_name.toLowerCase().includes(search));
+      return { total: match.length, items: match.slice(0, 100) };
+    });
     return {
-      total: r.total,
-      items: r.items.map((x) => ({
+      total: found.total,
+      items: found.items.map((x) => ({
         fullName: x.full_name,
         defaultBranch: x.default_branch,
         isPrivate: x.private,
@@ -280,7 +368,7 @@ export class RepositoriesController {
   @HttpCode(204)
   @Delete('git-connections/:id')
   async disconnect(@Me() me: Actor, @Param('id') id: string) {
-    const c = await this.db.repositoryConnection.delete({ where: { id } });
+    const c = await this.repos.disconnect(id);
     await this.audit.record(me, 'github.disconnected', 'connection', id, { account: c.accountLogin });
   }
   @Can('repository.manage', 'organization', 'body', 'organizationId')
@@ -291,6 +379,8 @@ export class RepositoriesController {
     });
     if (!c) throw notFound('Connection');
     if (c.suspendedAt) throw conflict('This GitHub installation is suspended');
+    // The person who connected GitHub must be able to open the repository, and the installation must include it.
+    await this.accounts.as(c, (token) => this.github.userRepo(token, b.fullName));
     const g = await this.github.repo(c.installationId, b.fullName);
     const data = { connectionId: c.id, cloneUrl: g.clone_url, defaultBranch: g.default_branch, isPrivate: g.private };
     return this.db.$transaction(async (tx: Tx) => {
@@ -310,6 +400,24 @@ export class RepositoriesController {
   async remove(@Me() me: Actor, @Param('id') id: string) {
     const r = await this.db.repository.delete({ where: { id } });
     await this.audit.record(me, 'repository.disconnected', 'repository', id, { fullName: r.fullName });
+  }
+  /** Starts or stops acting on GitHub's webhooks for this repository. The GitHub App delivers them for every repository. */
+  private async setWebhook(me: Actor, id: string, webhookEnabled: boolean) {
+    const r = await this.db.repository.update({ where: { id }, data: { webhookEnabled } });
+    await this.audit.record(me, webhookEnabled ? 'webhook.registered' : 'webhook.removed', 'repository', id, {
+      fullName: r.fullName,
+    });
+    return { id, webhookEnabled };
+  }
+  @Can('repository.manage', 'repository')
+  @Post('repositories/:id/webhook')
+  registerWebhook(@Me() me: Actor, @Param('id') id: string) {
+    return this.setWebhook(me, id, true);
+  }
+  @Can('repository.manage', 'repository')
+  @Delete('repositories/:id/webhook')
+  removeWebhook(@Me() me: Actor, @Param('id') id: string) {
+    return this.setWebhook(me, id, false);
   }
   private async withConnection(id: string) {
     const r = await this.db.repository.findUniqueOrThrow({ where: { id }, include: { connection: true } });

@@ -1,4 +1,4 @@
-import type { Permission } from '@deployos/contracts';
+import type { AdminPermission, Permission } from '@deployos/contracts';
 import { requestContext } from '@deployos/logger';
 import { sha256 } from '@deployos/security';
 import type { Tx, User } from '@deployos/database';
@@ -30,12 +30,17 @@ export type ResourceKind =
   | 'role';
 type Source = { kind: ResourceKind; from: 'params' | 'body' | 'query'; key: string };
 type Policy =
-  { type: 'public' } | { type: 'user' } | { type: 'admin' } | { type: 'can'; permission: Permission; source: Source };
+  | { type: 'public' }
+  | { type: 'user' }
+  | { type: 'admin'; permission: AdminPermission | 'super' }
+  | { type: 'can'; permission: Permission; source: Source };
 export const POLICY = 'deployos:policy';
 /** Every route must declare exactly one policy. A route without one is refused. */
 export const Public = () => SetMetadata(POLICY, { type: 'public' } satisfies Policy);
 export const Authenticated = () => SetMetadata(POLICY, { type: 'user' } satisfies Policy);
-export const PlatformAdmin = () => SetMetadata(POLICY, { type: 'admin' } satisfies Policy);
+/** `super` is for the one super administrator. Every other permission can be granted to administrators one by one. */
+export const PlatformAdmin = (permission: AdminPermission | 'super') =>
+  SetMetadata(POLICY, { type: 'admin', permission } satisfies Policy);
 export const Can = (permission: Permission, kind: ResourceKind, from: Source['from'] = 'params', key = 'id') =>
   SetMetadata(POLICY, { type: 'can', permission, source: { kind, from, key } } satisfies Policy);
 export const RATE = 'deployos:rate';
@@ -58,6 +63,11 @@ export const readCookie = (header: string | undefined, name: string) =>
     ?.split(/;\s*/)
     .find((c) => c.startsWith(`${name}=`))
     ?.slice(name.length + 1);
+
+export const suspended = () =>
+  new AppError(403, 'ACCOUNT_SUSPENDED', 'This account is suspended. Contact the platform administrator.');
+export const canAdminister = (u: User, permission: AdminPermission | 'super') =>
+  u.isSuperAdmin || (u.isPlatformAdmin && permission !== 'super' && u.adminPermissions.includes(permission));
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -116,15 +126,32 @@ export class Access {
     const organizationId = await this.organizationOf(kind, id);
     if (!organizationId || (actor.tokenOrganizationId && actor.tokenOrganizationId !== organizationId))
       throw notFound();
+    if (actor.user.suspendedAt) throw suspended();
     const member = await this.db.organizationMember.findUnique({
       where: { organizationId_userId: { organizationId, userId: actor.user.id } },
-      include: { role: true },
+      include: { role: true, organization: { include: { owner: true } } },
     });
     if (!member) throw notFound();
     if (!member.role.permissions.includes(permission))
       throw new AppError(403, 'FORBIDDEN', `Your role (${member.role.name}) does not include ${permission}`);
+    // Members of a suspended organization can still look, for example to see what is running, but change nothing.
+    if (!permission.endsWith('.read')) this.assertActive(member.organization);
     actor.organizationId = organizationId;
     return organizationId;
+  }
+  private assertActive(o: { suspendedAt: Date | null; owner: { suspendedAt: Date | null } | null }) {
+    if (o.suspendedAt || o.owner?.suspendedAt)
+      throw new AppError(
+        403,
+        'ORGANIZATION_SUSPENDED',
+        'This organization is suspended. Contact the platform administrator.',
+      );
+  }
+  /** For work that starts without a signed-in user, such as a push from GitHub. */
+  async requireActive(organizationId: string, tx: Tx = this.db) {
+    this.assertActive(
+      await tx.organization.findUniqueOrThrow({ where: { id: organizationId }, include: { owner: true } }),
+    );
   }
 }
 
@@ -155,8 +182,16 @@ export class AuthGuard implements CanActivate {
       await this.access.require(actor, permission, source.kind, id);
     } else if (actor.tokenOrganizationId)
       throw new AppError(403, 'FORBIDDEN', 'API tokens cannot be used for this operation');
-    if (policy.type === 'admin' && !actor.user.isPlatformAdmin)
-      throw new AppError(403, 'FORBIDDEN', 'Only platform administrators can do this');
+    if (policy.type === 'admin' && !canAdminister(actor.user, policy.permission))
+      throw new AppError(
+        403,
+        'FORBIDDEN',
+        !actor.user.isPlatformAdmin
+          ? 'Only platform administrators can do this'
+          : policy.permission === 'super'
+            ? 'Only the super administrator can do this'
+            : `Your administrator account does not include ${policy.permission}`,
+      );
     return true;
   }
   private async authenticate(req: AuthedRequest): Promise<Actor> {
@@ -165,6 +200,7 @@ export class AuthGuard implements CanActivate {
     if (bearer?.startsWith('dos_')) {
       const t = await this.db.apiToken.findUnique({ where: { tokenHash: sha256(bearer) }, include: { user: true } });
       if (!t || t.revokedAt || t.expiresAt < new Date() || t.user.deletedAt) throw denied;
+      if (t.user.suspendedAt) throw suspended();
       if (!t.lastUsedAt || Date.now() - t.lastUsedAt.getTime() > 60000)
         await this.db.apiToken.update({ where: { id: t.id }, data: { lastUsedAt: new Date() } });
       return {
@@ -193,7 +229,12 @@ export class AuthGuard implements CanActivate {
     }
     const s = await this.db.session.findUnique({ where: { id: sid }, include: { user: true } });
     if (!s || s.revokedAt || s.expiresAt < new Date() || s.user.deletedAt) throw denied;
+    if (s.user.suspendedAt) throw suspended();
     return { user: s.user, sessionId: s.id, tokenOrganizationId: null, organizationId: null };
+  }
+  async sessionIsAlive(id: string) {
+    const s = await this.db.session.findUnique({ where: { id }, include: { user: true } });
+    return !!s && !s.revokedAt && s.expiresAt > new Date() && !s.user.deletedAt && !s.user.suspendedAt;
   }
   /** A cross-site form cannot set this header, and a cross-site script would fail the CORS preflight. */
   private checkCsrf(req: AuthedRequest) {
@@ -202,7 +243,7 @@ export class AuthGuard implements CanActivate {
     if (!req.header('x-deployos-client') || (origin && origin !== new URL(this.config.PUBLIC_URL).origin))
       throw new AppError(403, 'CSRF', 'This request did not come from the dashboard');
   }
-  private async throttle(key: string, limit: number) {
+  async throttle(key: string, limit: number) {
     // A sliding minute: part of the last window still counts, so waiting for the clock to tick does not double the limit.
     const now = Date.now() / 60000,
       window = Math.floor(now),
@@ -252,5 +293,17 @@ export class Audit {
         correlationId: correlationId(),
       },
     });
+  }
+  /** Marks the entry as an administrator's, so an organization's own log shows it without the administrator's details. */
+  admin(
+    actor: Actor,
+    action: string,
+    targetType: string,
+    targetId: string | null,
+    metadata: object = {},
+    organizationId: string | null = null,
+    tx?: Tx,
+  ) {
+    return this.record(actor, `admin.${action}`, targetType, targetId, metadata, tx, organizationId);
   }
 }

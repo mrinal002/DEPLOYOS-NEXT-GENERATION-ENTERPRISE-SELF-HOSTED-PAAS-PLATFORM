@@ -1,6 +1,8 @@
 import { z } from 'zod';
 import { BuildOverrides, HealthCheck, RepoPath } from './config.js';
-import { PERMISSIONS } from './permissions.js';
+import { NOTIFIABLE } from './events.js';
+import { ADMIN_PERMISSION_KEYS, PERMISSIONS } from './permissions.js';
+import { LimitOverrides, LimitsInput } from './plans.js';
 
 const name = z.string().trim().min(1).max(80);
 const email = z
@@ -33,6 +35,20 @@ export const CreateApiToken = z.object({
   expiresInDays: z.number().int().min(1).max(365).default(90),
 });
 
+export const UpdateProfile = z.object({ name });
+export const ChangePassword = z.object({ currentPassword: z.string().max(200).default(''), password });
+export const NotificationPreferences = z.object({
+  preferences: z
+    .array(
+      z.object({
+        event: z.enum(Object.keys(NOTIFIABLE) as [keyof typeof NOTIFIABLE]),
+        inApp: z.boolean(),
+        email: z.boolean(),
+      }),
+    )
+    .max(50),
+});
+
 export const CreateOrganization = z.object({ name });
 export const InviteMember = z.object({ email, roleId: id });
 export const ChangeRole = z.object({ roleId: id });
@@ -59,6 +75,7 @@ export const CreateService = z.object({
   autoDeploy: z.boolean().default(true),
   previews: z.boolean().default(false),
   isPublic: z.boolean().default(true),
+  autoRollback: z.boolean().default(false),
 });
 export const UpdateService = z
   .object({
@@ -74,6 +91,7 @@ export const UpdateService = z
     autoDeploy: z.boolean(),
     previews: z.boolean(),
     isPublic: z.boolean(),
+    autoRollback: z.boolean(),
   })
   .partial();
 
@@ -84,6 +102,33 @@ export const AnalyzeRepository = z.object({
   branch: BranchName.optional(),
   rootDirectory: RepoPath.default(''),
   build: BuildOverrides.default({ builder: 'auto' }),
+});
+export const CreateStack = z.object({
+  organizationId: id,
+  analysisId: id,
+  name,
+  repositoryId: id.optional(),
+  branch: BranchName,
+  /** Values for the variables in the analysis. A variable that is left out keeps its suggested or generated value. */
+  variables: z.record(VariableKey, z.string().max(65536)).default({}),
+  /** The user agreed to everything in the analysis's `confirm`. */
+  accepted: z.boolean().default(false),
+  /** Leaves services out, or changes what they may use. */
+  services: z
+    .array(
+      z.object({
+        name: z.string().max(200),
+        include: z.boolean().default(true),
+        /** Runs this published image instead of building the service, for example when a build needs too much memory. */
+        image: z.string().trim().max(300).optional(),
+        /** Whether it gets an address on the internet. */
+        isPublic: z.boolean().optional(),
+        cpu: z.number().min(0.1).max(32),
+        memoryMb: z.number().int().min(64).max(131072),
+      }),
+    )
+    .max(50)
+    .default([]),
 });
 export const ConnectRepository = z.object({
   organizationId: id,
@@ -147,6 +192,8 @@ export const AttachVolume = z.object({
     ),
 });
 export const ConfirmName = z.object({ confirm: z.string() });
+/** `deleteData` also deletes the project's databases and volumes for good. Without it a project that has any is kept. */
+export const DeleteProject = z.object({ confirm: z.string(), deleteData: z.boolean().default(false) });
 export const CreateServerToken = z.object({ name, roles: z.array(z.enum(['build', 'runtime'])).min(1) });
 export const ServerState = z.object({ draining: z.boolean() });
 export const AlertRuleInput = z.object({
@@ -186,6 +233,53 @@ export const LogQuery = z.object({
 export const MetricQuery = z.object({
   minutes: z.coerce.number().int().min(5).max(10080).default(60),
   environmentId: id.optional(),
+});
+
+export const AdminList = Page.extend({
+  q: z.string().trim().max(200).optional(),
+  status: z.string().max(30).optional(),
+  userId: id.optional(),
+  organizationId: id.optional(),
+});
+export const AdminLogs = z.object({
+  organizationId: id.optional(),
+  serviceId: id.optional(),
+  deploymentId: id.optional(),
+  kind: z.enum(['BUILD', 'DEPLOY', 'RUNTIME']).optional(),
+  q: z.string().max(200).optional(),
+  before: z.string().regex(/^\d+$/).optional(),
+  limit: z.coerce.number().int().min(1).max(500).default(200),
+});
+const adminPermissions = z.array(z.enum(ADMIN_PERMISSION_KEYS as [(typeof ADMIN_PERMISSION_KEYS)[number]]));
+export const AdminCreateUser = z.object({ email, name, planId: z.string().max(40).optional() });
+export const AdminUpdateUser = z.object({ email, name }).partial();
+export const AdminSuspend = z.object({
+  reason: z.string().trim().min(1, 'Give a reason').max(500),
+  stopApps: z.boolean().default(false),
+});
+export const AdminDeleteUser = z.object({ confirm: z.string(), deleteProjects: z.boolean().default(false) });
+export const AdminGrant = z.object({ permissions: adminPermissions.min(1) });
+export const AdminTransfer = z.object({ userId: id, password: z.string().min(1).max(200) });
+export const AdminLimits = z.object({ limits: LimitOverrides });
+export const AssignPlan = z.object({ planId: z.string().max(40) });
+export const PlanInput = z.object({
+  name,
+  limits: LimitsInput,
+  priceCents: z.number().int().min(0).max(100000000).nullable().default(null),
+  currency: z.string().length(3).toUpperCase().default('USD'),
+  isPublic: z.boolean().default(true),
+});
+export const CreatePlan = PlanInput.extend({ id: z.string().regex(/^[a-z][a-z0-9-]{1,38}$/, 'Use lowercase letters') });
+export const Announcement = z.object({
+  title: z.string().trim().min(1).max(120),
+  body: z.string().trim().min(1).max(2000),
+  email: z.boolean().default(false),
+});
+export const PlatformSettings = z.object({
+  allowRegistration: z.boolean(),
+  defaultPlanId: z.string().max(40),
+  deploymentsPaused: z.boolean(),
+  supportEmail: z.union([z.literal(''), email]),
 });
 
 export const ApiErrorBody = z.object({

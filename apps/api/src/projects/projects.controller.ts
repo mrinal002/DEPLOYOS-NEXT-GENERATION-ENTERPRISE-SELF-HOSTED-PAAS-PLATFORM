@@ -1,5 +1,6 @@
 import {
   ConfirmName,
+  DeleteProject,
   CreateEnvironment,
   CreateProject,
   CreateService,
@@ -11,10 +12,11 @@ import type { Prisma } from '@deployos/database';
 import { Controller, Delete, Get, HttpCode, Param, Patch, Post } from '@nestjs/common';
 import { ApiTags } from '@nestjs/swagger';
 import { Billing } from '../billing/billing.js';
-import { Audit, Can, Me, type Actor } from '../core/auth.js';
+import { Access, Audit, Can, Me, type Actor } from '../core/auth.js';
 import { Config } from '../core/config.js';
 import { AppError, ZBody, conflict, invalid } from '../core/http.js';
 import { Db } from '../core/infra.js';
+import { Settings } from '../core/settings.js';
 import { Repositories } from '../repositories/repositories.js';
 import { Projects } from './projects.service.js';
 
@@ -30,6 +32,8 @@ export class ProjectsController {
     private audit: Audit,
     private billing: Billing,
     private config: Config,
+    private access: Access,
+    private settings: Settings,
   ) {}
   @Can('project.read', 'organization')
   @Get('organizations/:id/projects')
@@ -73,7 +77,7 @@ export class ProjectsController {
   @Can('project.read', 'project')
   @Get('projects/:id')
   async get(@Param('id') id: string) {
-    return this.db.project.findUniqueOrThrow({
+    const project = await this.db.project.findUniqueOrThrow({
       where: { id },
       include: {
         environments: { where: NOT_DELETED, orderBy: { createdAt: 'asc' } },
@@ -99,6 +103,7 @@ export class ProjectsController {
         },
       },
     });
+    return { ...project, deploymentsPaused: (await this.settings.all()).deploymentsPaused };
   }
   @Can('project.write', 'project')
   @Patch('projects/:id')
@@ -109,11 +114,16 @@ export class ProjectsController {
   @Can('project.delete', 'project')
   @HttpCode(204)
   @Post('projects/:id/delete')
-  async remove(@Me() me: Actor, @Param('id') id: string, @ZBody(ConfirmName) b: Out<typeof ConfirmName>) {
-    const p = await this.db.project.findUniqueOrThrow({ where: { id } });
+  async remove(@Me() me: Actor, @Param('id') id: string, @ZBody(DeleteProject) b: Out<typeof DeleteProject>) {
+    const p = await this.db.project.findUniqueOrThrow({
+      where: { id },
+      include: { _count: { select: { databases: true, volumes: true } } },
+    });
     if (b.confirm !== p.name) throw invalid('Type the project name to confirm');
-    await this.projects.deleteProject(id);
-    await this.audit.record(me, 'project.deleted', 'project', id, { name: p.name });
+    if (b.deleteData && p._count.databases) await this.access.require(me, 'database.manage', 'project', id);
+    if (b.deleteData && p._count.volumes) await this.access.require(me, 'volume.manage', 'project', id);
+    await this.projects.deleteProject(id, b.deleteData);
+    await this.audit.record(me, 'project.deleted', 'project', id, { name: p.name, ...p._count });
   }
   @Can('project.write', 'project')
   @Post('projects/:id/environments')
@@ -138,24 +148,25 @@ export class ProjectsController {
   async createService(@Me() me: Actor, @ZBody(CreateService) b: Out<typeof CreateService>) {
     const organizationId = me.organizationId!;
     await this.billing.assertResources(organizationId, b.cpu, b.memoryMb);
-    const limits = await this.billing.limits(organizationId);
-    if (
-      (await this.db.service.count({ where: { projectId: b.projectId, deletedAt: null } })) >= limits.servicesPerProject
-    )
-      throw new AppError(402, 'PLAN_LIMIT', `Your plan allows ${limits.servicesPerProject} services per project`);
     const repo = await this.repos.resolve(organizationId, b.repositoryUrl, b.repositoryId);
     const slug = await this.projects.freeSlug(b.name, (s) =>
       this.db.service.findUnique({ where: { projectId_slug: { projectId: b.projectId, slug: s } } }),
     );
     const { repositoryUrl: _u, repositoryId: _r, ...rest } = b;
-    const s = await this.db.service.create({
-      data: {
-        ...rest,
-        slug,
-        repositoryUrl: repo.cloneUrl,
-        repositoryName: repo.fullName,
-        repositoryId: repo.repositoryId ?? null,
-      },
+    const s = await this.db.$transaction(async (tx) => {
+      const { organization: limits } = await this.billing.reserve(tx, organizationId, { services: 1 });
+      if ((await tx.service.count({ where: { projectId: b.projectId, deletedAt: null } })) >= limits.servicesPerProject)
+        throw new AppError(402, 'PLAN_LIMIT', `Your plan allows ${limits.servicesPerProject} services per project`);
+      return tx.service.create({
+        data: {
+          ...rest,
+          slug,
+          createdById: me.user.id,
+          repositoryUrl: repo.cloneUrl,
+          repositoryName: repo.fullName,
+          repositoryId: repo.repositoryId ?? null,
+        },
+      });
     });
     await this.audit.record(me, 'service.created', 'service', s.id, { name: s.name, repository: repo.fullName });
     return s;

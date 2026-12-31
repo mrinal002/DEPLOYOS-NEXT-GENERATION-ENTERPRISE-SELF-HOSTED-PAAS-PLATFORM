@@ -22,17 +22,24 @@ DeployOS is built end to end: control plane, execution agent, dashboard, install
 - Plans, limits and usage metering. Invoices have a table and a page, but nothing creates them until a payment provider is connected, and nothing is charged
 - Dashboard with light and dark themes, command palette, shortcuts and phone layout
 
+### Multi-user platform
+
+- Users, administrators and organizations as described in [ARCHITECTURE.md](ARCHITECTURE.md#tenants), with safeguards listed in [SECURITY.md](SECURITY.md#administrators)
+- 18 limits on plans, organizations and users, checked before anything is created
+- All 22 acceptance scenarios with two administrators and two users are one test, `tests/e2e/tenants.test.ts`. Races, permissions, suspension and database constraints are in `tests/integration/admin.test.ts`
+- Not included: administrator impersonation, on purpose, and payments, because no provider is connected. Billing notifications are therefore only sent for plan changes
+
 ## Architecture and services
 
 Two backend programs, `apps/api` and `apps/agent`, and `apps/dashboard`. The 35 requested domains are modules; [ARCHITECTURE.md](ARCHITECTURE.md) maps them and [TECHNICAL_DECISIONS.md](TECHNICAL_DECISIONS.md) explains why they are not 35 servers.
 
 ## API
 
-120 endpoints, listed in [API.md](API.md).
+180 endpoints, listed in [API.md](API.md).
 
 ## Database models
 
-43 models: `User`, `Session`, `AuthToken`, `ApiToken`, `Organization`, `Role`, `OrganizationMember`, `Invitation`, `Project`, `Environment`, `Service`, `RepositoryConnection`, `Repository`, `WebhookDelivery`, `RepositoryAnalysis`, `ServiceTarget`, `Deployment`, `DeploymentEvent`, `Build`, `Container`, `Server`, `ServerToken`, `AgentTask`, `Domain`, `Certificate`, `Variable`, `VariableVersion`, `DatabaseInstance`, `Volume`, `Backup`, `LogEntry`, `ServerMetric`, `ContainerMetric`, `AlertRule`, `Notification`, `NotificationChannel`, `Subscription`, `UsageRecord`, `Invoice`, `AuditLog`, `OutboxEvent`, `ProcessedEvent`, `DeadLetterEvent`.
+48 models: `User`, `Session`, `AuthToken`, `ApiToken`, `Organization`, `Role`, `OrganizationMember`, `Invitation`, `Project`, `Environment`, `Service`, `RepositoryConnection`, `Repository`, `WebhookDelivery`, `RepositoryAnalysis`, `ServiceTarget`, `Deployment`, `DeploymentEvent`, `Build`, `Container`, `Server`, `ServerToken`, `AgentTask`, `Domain`, `Certificate`, `Variable`, `VariableVersion`, `DatabaseInstance`, `Volume`, `Backup`, `LogEntry`, `ServerMetric`, `ContainerMetric`, `AlertRule`, `Notification`, `NotificationChannel`, `Subscription`, `UsageRecord`, `Invoice`, `AuditLog`, `OutboxEvent`, `ProcessedEvent`, `DeadLetterEvent`, `GithubAccount`, `NotificationPreference`, `Plan`, `ResourceQuota`, `PlatformSetting`.
 
 ## Infrastructure components
 
@@ -40,7 +47,7 @@ Traefik, PostgreSQL, Redis, RustFS (S3), BuildKit. Optional: Prometheus, Grafana
 
 ## Test results
 
-100 unit tests and 50 integration and end-to-end tests pass. 4 tests need Docker and were skipped. Lint, type checks and builds pass.
+Unit, integration and end-to-end tests pass, also with real Docker. [PROGRESS.md](PROGRESS.md) has the numbers. Lint, type checks and builds pass.
 
 ## Security findings
 
@@ -58,7 +65,11 @@ See [SECURITY.md](SECURITY.md). Four problems were found and fixed; one moderate
 
 **Builds and Git**
 
-- Compose files are detected and reported, but not deployed as a group.
+- Compose files are translated, not run. Host mounts, privileged mode, devices, host networking, `extends`, profiles, one-time jobs and volumes shared by several services are left out, and the form says so.
+- Projects put together from apps are a best guess. Database migrations, third-party keys and addresses fixed in server
+  code still need the owner.
+- All services of a Compose project must fit on one server, because they share a network there.
+- Submodules are fetched only from the repository's own Git host and without its token, so private ones are left out.
 - A monorepo build sees only the chosen root directory.
 - Repositories added by URL do not deploy on push. That needs the GitHub App.
 - Repositories that moved must be entered at their new address.

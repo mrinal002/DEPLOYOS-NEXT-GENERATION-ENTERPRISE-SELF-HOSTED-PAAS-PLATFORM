@@ -31,6 +31,12 @@ export class Domains {
     if (await tx.domain.findFirst({ where: { serviceId: service.id, environmentId, isPlatform: true } })) return;
     const env = await tx.environment.findUniqueOrThrow({ where: { id: environmentId } });
     const label = slugify(`${service.slug}-${project.slug}${env.isProduction ? '' : `-${env.slug}`}`);
+    await this.addPlatformDomain(tx, service.id, project.organizationId, environmentId, label);
+  }
+  /** Gives a service an address below the platform's own domain and returns it. */
+  async addPlatformDomain(tx: Tx, serviceId: string, organizationId: string, environmentId: string, label: string) {
+    // Two people can deploy projects with the same names at the same moment. The second one waits and gets a suffix.
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(4204, hashtext(${label}))`;
     const taken = await tx.domain.findFirst({ where: { hostname: `${label}.${this.config.PLATFORM_DOMAIN}` } });
     const hostname = `${
       taken
@@ -42,8 +48,8 @@ export class Domains {
     }.${this.config.PLATFORM_DOMAIN}`;
     await tx.domain.create({
       data: {
-        organizationId: project.organizationId,
-        serviceId: service.id,
+        organizationId,
+        serviceId,
         environmentId,
         hostname,
         isPlatform: true,
@@ -51,6 +57,7 @@ export class Domains {
         verifiedAt: new Date(),
       },
     });
+    return hostname;
   }
   async create(actor: Actor, serviceId: string, environmentId: string, hostname: string) {
     const reserved = [this.config.PLATFORM_DOMAIN, new URL(this.config.PUBLIC_URL).hostname];
@@ -258,6 +265,25 @@ export class DomainsController {
         orderBy: { createdAt: 'asc' },
       })
     ).map((d) => this.domains.withInstructions(d));
+  }
+  @Can('service.read', 'organization')
+  @Get('api/v1/organizations/:id/domains')
+  listAll(@Param('id') id: string) {
+    return this.db.domain.findMany({
+      where: { organizationId: id, service: { deletedAt: null } },
+      select: {
+        id: true,
+        hostname: true,
+        isPlatform: true,
+        verifiedAt: true,
+        lastError: true,
+        createdAt: true,
+        certificate: { select: { status: true, notAfter: true } },
+        environment: { select: { name: true } },
+        service: { select: { id: true, name: true, project: { select: { id: true, name: true } } } },
+      },
+      orderBy: { createdAt: 'desc' },
+    });
   }
   @Can('domain.manage', 'domain')
   @RateLimit(20)

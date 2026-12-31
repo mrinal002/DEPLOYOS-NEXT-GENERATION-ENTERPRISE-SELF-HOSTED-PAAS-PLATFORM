@@ -5,6 +5,7 @@ import { Billing } from '../billing/billing.js';
 import { Audit, correlationId, type Actor } from '../core/auth.js';
 import { conflict, notFound } from '../core/http.js';
 import { Db } from '../core/infra.js';
+import { Data } from '../data/data.js';
 import { Deployments } from '../deployments/deployments.service.js';
 
 @Injectable()
@@ -14,16 +15,18 @@ export class Projects {
     private billing: Billing,
     private audit: Audit,
     private deployments: Deployments,
+    private data: Data,
   ) {}
   async create(actor: Actor, organizationId: string, name: string, description: string) {
-    await this.billing.assertWithin(organizationId, 'projects');
     const slug = await this.freeSlug(name, (s) =>
       this.db.project.findUnique({ where: { organizationId_slug: { organizationId, slug: s } } }),
     );
     return this.db.$transaction(async (tx) => {
+      await this.billing.reserve(tx, organizationId, { projects: 1 });
       const p = await tx.project.create({
         data: {
           organizationId,
+          createdById: actor.user.id,
           name,
           description,
           slug,
@@ -93,15 +96,21 @@ export class Projects {
       }),
     ]);
   }
-  async deleteProject(id: string) {
+  async deleteProject(id: string, deleteData = false) {
     const [databases, volumes] = await Promise.all([
-      this.db.databaseInstance.count({ where: { projectId: id } }),
-      this.db.volume.count({ where: { projectId: id } }),
+      this.db.databaseInstance.findMany({ where: { projectId: id } }),
+      this.db.volume.findMany({ where: { projectId: id } }),
     ]);
-    if (databases || volumes)
-      throw conflict('Delete the databases and volumes in this project first, so data is never removed by accident');
+    if ((databases.length || volumes.length) && !deleteData)
+      throw conflict(
+        `This project still has ${databases.length} databases and ${volumes.length} volumes. Choose to delete their data too.`,
+        'HAS_DATA',
+      );
     for (const s of await this.db.service.findMany({ where: { projectId: id, deletedAt: null } }))
       await this.deleteService(s.id);
+    // Their containers are stopping now. Removing the storage is tried again until nothing uses it.
+    for (const d of databases) if (d.status !== 'DELETING') await this.data.databaseAction(d.id, 'delete');
+    for (const v of volumes) await this.data.removeVolume(v);
     await this.db.project.update({ where: { id }, data: { deletedAt: new Date(), slug: `deleted-${id}` } });
   }
 }

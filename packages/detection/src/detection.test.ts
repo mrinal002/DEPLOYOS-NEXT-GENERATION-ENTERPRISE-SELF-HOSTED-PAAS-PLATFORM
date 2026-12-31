@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { detect, type RepoFiles } from './index';
+import { detect, type DetectionError, type RepoFiles } from './index';
 
 const repo = (f: Record<string, string>): RepoFiles => ({
   has: (p) => p in f,
@@ -179,5 +179,58 @@ describe('detection', () => {
     expect(() => detect(repo({ 'package.json': '{}' }))).toThrow('start command');
     expect(() => detect(repo({ 'package.json': '{bad' }))).toThrow('No supported language');
     expect(() => detect(repo({}), '', { builder: 'dockerfile' })).toThrow('Dockerfile was not found');
+  });
+});
+
+describe('apps in subfolders', () => {
+  const failing = (f: Record<string, string>, root = '') => {
+    try {
+      detect(repo(f), root);
+    } catch (e) {
+      return e as DetectionError;
+    }
+    throw new Error('It should not have found an app');
+  };
+  const stub = { 'package.json': pkg({ 'some-lib': '1' }), 'package-lock.json': '' };
+  it('offers each app when the top folder starts nothing, with the settings that build it', () => {
+    const e = failing({
+      ...stub,
+      'admin/package.json': pkg({ vue: '3', vite: '7' }, { build: 'vite build' }),
+      'admin/Dockerfile':
+        'FROM node AS build\nCOPY admin/package.json ./\nCOPY admin/ .\nFROM nginx\nCOPY --from=build /app/dist /x\nCOPY docker/nginx/admin.conf /etc/\nEXPOSE 80',
+      'docker/nginx/Dockerfile': 'FROM nginx',
+      'docker/nginx/admin.conf': '',
+      'backend/Dockerfile': 'FROM sdk\nCOPY App.sln ./\nCOPY src/Api/Api.csproj ./src/Api/\nCOPY . .',
+      'backend/App.sln': '',
+      'backend/src/Api/Api.csproj': '<Project Sdk="Microsoft.NET.Sdk.Web">',
+      'client/package.json': pkg({ nuxt: '4' }, { build: 'nuxt build' }),
+      'docs/package.json': pkg({ express: '5' }, { start: 'node .' }),
+      'tests/fake/package.json': pkg({ express: '5' }, { start: 'node .' }),
+    });
+    expect(e.report.apps).toEqual([
+      { path: 'admin', rootDirectory: '', dockerfilePath: 'admin/Dockerfile', language: 'Node.js', framework: 'Vue' },
+      {
+        path: 'backend',
+        rootDirectory: 'backend',
+        dockerfilePath: 'Dockerfile',
+        language: '.NET',
+        framework: 'ASP.NET Core',
+      },
+      { path: 'client', rootDirectory: 'client', dockerfilePath: null, language: 'Node.js', framework: 'Nuxt' },
+    ]);
+    expect(e.message).toMatch(/3 apps in subfolders.*admin, backend, client/);
+  });
+  it('takes the port of the final image, not of a development stage', () => {
+    const f = 'FROM node AS dev\nEXPOSE 5173\nFROM nginx AS prod\nEXPOSE 80\n';
+    expect(plan({ Dockerfile: f }).port).toBe(80);
+    expect(plan({ Dockerfile: 'FROM node AS base\nEXPOSE 3000\nFROM base\nCMD x' }).port).toBe(3000);
+  });
+  it('is not stopped by a package.json that only holds tooling', () => {
+    const p = plan({ ...stub, 'requirements.txt': 'flask', 'app.py': '' });
+    expect([p.language, p.framework]).toEqual(['Python', 'Flask']);
+  });
+  it('keeps the plain message when there is nothing below either', () => {
+    expect(failing(stub).message).toMatch(/Set a start command/);
+    expect(failing({ 'README.md': '' }).message).toMatch(/No supported language/);
   });
 });

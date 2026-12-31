@@ -154,7 +154,11 @@ async function machine() {
     capacity: { cpus: cpus().length, memoryMb: totalmem() / mb, diskMb: (disk.blocks * disk.bsize) / mb },
   };
 }
+let memoryChecked = Date.now();
 async function heartbeat(shipper: LogShipper) {
+  const since = memoryChecked;
+  memoryChecked = Date.now();
+  const starved = await docker.outOfMemory(since - 5000);
   const list = await docker.managed();
   shipper.sync(list);
   const apps = list.filter((c) => c.Labels['deployos.container']);
@@ -173,7 +177,7 @@ async function heartbeat(shipper: LogShipper) {
             running: !!info?.State.Running && !info.State.Restarting,
             exitCode: info?.State.ExitCode ?? null,
             restartCount: info?.RestartCount ?? 0,
-            oomKilled: !!info?.State.OOMKilled,
+            oomKilled: !!info?.State.OOMKilled || starved.has(c.Id),
             hostPort: bound ? Number(bound) : null,
             stats,
           };

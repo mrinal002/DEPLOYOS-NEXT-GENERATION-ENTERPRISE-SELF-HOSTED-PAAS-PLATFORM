@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { computed, reactive, ref } from 'vue';
 import { del, patch, post } from '@/lib/api';
-import { ago, mb } from '@/lib/format';
+import { ago, many, mb } from '@/lib/format';
+import { useSession } from '@/lib/session';
 import { useAction, useGet } from '@/lib/use';
 import Btn from '@/ui/Btn.vue';
 import Chart from '@/ui/Chart.vue';
@@ -13,6 +14,10 @@ import Load from '@/ui/Load.vue';
 import Meter from '@/ui/Meter.vue';
 import Modal from '@/ui/Modal.vue';
 import State from '@/ui/State.vue';
+const p = defineProps<{ role: 'build' | 'runtime' }>();
+const session = useSession(),
+  manage = computed(() => session.admin('infrastructure.manage')),
+  shownServers = computed(() => q.data.value?.servers.filter((s: any) => s.roles.includes(p.role)) ?? []);
 const q = useGet<any>('/servers', 10000),
   adding = ref(false),
   token = ref<any>(null),
@@ -50,15 +55,15 @@ const close = (o: boolean) => {
 </script>
 <template>
   <div class="mb-6 flex items-center justify-between">
-    <h1>Servers</h1>
-    <Btn kind="primary" @click="adding = true">Add server</Btn>
+    <h1>{{ role === 'build' ? 'Build Workers' : 'Execution Servers' }}</h1>
+    <Btn v-if="manage" kind="primary" @click="adding = true">Add server</Btn>
   </div>
-  <Load :q="q" v-slot="{ data }"
-    ><Empty v-if="!data.servers.length" title="No servers connected"
+  <Load :q="q"
+    ><Empty v-if="!shownServers.length" title="No servers connected"
       >Add a Linux server to build and run your apps.</Empty
     >
     <div class="grid gap-4">
-      <section v-for="s in data.servers" :key="s.id" class="panel p-5">
+      <section v-for="s in shownServers" :key="s.id" class="panel p-5">
         <div class="flex flex-wrap items-center gap-3">
           <div class="mr-auto">
             <p class="font-semibold">{{ s.name }}</p>
@@ -71,8 +76,8 @@ const close = (o: boolean) => {
             small
             @click="shown = shown === s.id ? '' : s.id"
             >{{ shown === s.id ? 'Hide history' : 'History' }}</Btn
-          ><Btn small @click="drain.mutate(s)">{{ s.draining ? 'Accept work' : 'Drain' }}</Btn
-          ><Btn small kind="quiet" @click="doomed = s">Remove</Btn>
+          ><Btn v-if="manage" small @click="drain.mutate(s)">{{ s.draining ? 'Accept work' : 'Drain' }}</Btn
+          ><Btn v-if="manage" small kind="quiet" @click="doomed = s">Remove</Btn>
         </div>
         <div class="mt-4 grid gap-5 sm:grid-cols-3">
           <Meter
@@ -92,7 +97,9 @@ const close = (o: boolean) => {
             :text="`${mb(s.usage?.diskUsedMb ?? 0)} of ${mb(s.diskMb)}`"
           />
         </div>
-        <p class="mt-3 text-xs text-ink-2">{{ s.containers }} app containers, {{ s.databases }} databases</p>
+        <p class="mt-3 text-xs text-ink-2">
+          {{ many(s.containers, 'app container') }}, {{ many(s.databases, 'database') }}
+        </p>
         <div v-if="shown === s.id && metrics.data.value" class="mt-4 grid gap-4 lg:grid-cols-2">
           <Chart
             title="CPU"

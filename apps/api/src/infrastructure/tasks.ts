@@ -64,22 +64,24 @@ export class AgentTasks {
   /** A draining server finishes work aimed at it, such as stopping containers, but takes nothing new. */
   async lease(server: Server, roles: string[], slots: number) {
     const allowed = roles.filter((r) => server.roles.includes(r));
+    // Builds take turns between organizations, so one that queues hundreds cannot keep the others waiting.
     const candidates = await this.db.$queryRaw<{ id: string; organizationId: string | null; kind: string }[]>`
-      SELECT id, "organizationId", kind FROM "AgentTask" WHERE status = 'PENDING' AND role = ANY(${allowed}) AND "availableAt" <= now()
-      AND ("serverId" = ${server.id}::uuid OR ("serverId" IS NULL AND ${!server.draining})) ORDER BY "createdAt" LIMIT 50`;
+      SELECT id, "organizationId", kind FROM (
+        SELECT id, "organizationId", kind, "createdAt", CASE WHEN kind = 'image.build' THEN row_number() OVER (PARTITION BY kind, "organizationId" ORDER BY "createdAt") ELSE 0 END AS turn
+        FROM "AgentTask" WHERE status = 'PENDING' AND role = ANY(${allowed}) AND "availableAt" <= now()
+        AND ("serverId" = ${server.id}::uuid OR ("serverId" IS NULL AND ${!server.draining}))) t
+      ORDER BY turn, "createdAt" LIMIT 200`;
+    const full = new Set<string>();
     const out: { id: string; kind: string; attempt: number; payload: unknown }[] = [];
     for (const c of candidates) {
       if (out.length >= slots) break;
-      if (c.kind === 'image.build' && c.organizationId) {
-        const [running, limits] = await Promise.all([
-          this.db.agentTask.count({
-            where: { kind: 'image.build', status: 'LEASED', organizationId: c.organizationId },
-          }),
-          this.billing.limits(c.organizationId),
-        ]);
-        if (running >= limits.concurrentBuilds) continue;
-      }
+      const builder = c.kind === 'image.build' ? c.organizationId : null;
+      if (builder && full.has(builder)) continue;
       const task = await this.db.$transaction(async (tx) => {
+        if (builder && !(await this.mayBuild(tx, builder))) {
+          full.add(builder);
+          return null;
+        }
         const { count } = await tx.agentTask.updateMany({
           where: { id: c.id, status: 'PENDING' },
           data: { status: 'LEASED', leasedBy: server.id, attempts: { increment: 1 }, leaseUntil: this.leaseEnd() },
@@ -108,6 +110,18 @@ export class AgentTasks {
       }
     }
     return out;
+  }
+  /** Holds the account while counting, so two servers cannot both start its last allowed build. */
+  private async mayBuild(tx: Tx, organizationId: string) {
+    const { ownerId } = await tx.organization.findUniqueOrThrow({ where: { id: organizationId } });
+    await this.billing.lock(tx, ownerId ?? organizationId);
+    const p = await this.billing.policy(organizationId, tx);
+    const running = (ids: string[]) =>
+      tx.agentTask.count({ where: { kind: 'image.build', status: 'LEASED', organizationId: { in: ids } } });
+    return (
+      (await running([organizationId])) < p.organization.concurrentBuilds &&
+      (await running(p.organizationIds)) < p.account.concurrentBuilds
+    );
   }
   private leaseEnd = () => new Date(Date.now() + this.config.LEASE_SECONDS * 1000);
   renew = (serverId: string, ids: string[]) =>

@@ -5,6 +5,7 @@ import { ApiTags } from '@nestjs/swagger';
 import { Audit, Can, Me, type Actor } from '../core/auth.js';
 import { ZBody, invalid, notFound } from '../core/http.js';
 import { Db, Secrets } from '../core/infra.js';
+import type { Tx } from '@deployos/database';
 
 export type Resolved = { key: string; value: string; secret: boolean };
 type Scope = { serviceId?: string | null; environmentId?: string | null };
@@ -25,31 +26,39 @@ export class Variables {
   }
   async set(projectId: string, s: Scope, vars: { key: string; value: string; isSecret: boolean }[], userId: string) {
     await this.assertScope(projectId, s);
+    await this.db.$transaction((tx) => this.write(tx, projectId, s, vars, userId));
+  }
+  /** Stores variables inside the caller's transaction. The caller has already checked the scope. */
+  async write(
+    tx: Tx,
+    projectId: string,
+    s: Scope,
+    vars: { key: string; value: string; isSecret: boolean }[],
+    userId: string,
+  ) {
     const scope = scopeKey(projectId, s);
-    await this.db.$transaction(async (tx) => {
-      for (const v of vars) {
-        const row = await tx.variable.upsert({
-          where: { scope_key: { scope, key: v.key } },
-          create: {
-            projectId,
-            serviceId: s.serviceId ?? null,
-            environmentId: s.environmentId ?? null,
-            scope,
-            key: v.key,
-            isSecret: v.isSecret,
-          },
-          update: { version: { increment: 1 }, isSecret: v.isSecret },
-        });
-        await tx.variableVersion.create({
-          data: {
-            variableId: row.id,
-            version: row.version,
-            ciphertext: this.secrets.encrypt(v.value, box(row.id)),
-            createdById: userId,
-          },
-        });
-      }
-    });
+    for (const v of vars) {
+      const row = await tx.variable.upsert({
+        where: { scope_key: { scope, key: v.key } },
+        create: {
+          projectId,
+          serviceId: s.serviceId ?? null,
+          environmentId: s.environmentId ?? null,
+          scope,
+          key: v.key,
+          isSecret: v.isSecret,
+        },
+        update: { version: { increment: 1 }, isSecret: v.isSecret },
+      });
+      await tx.variableVersion.create({
+        data: {
+          variableId: row.id,
+          version: row.version,
+          ciphertext: this.secrets.encrypt(v.value, box(row.id)),
+          createdById: userId,
+        },
+      });
+    }
   }
   private async read(where: object) {
     const rows = await this.db.variable.findMany({

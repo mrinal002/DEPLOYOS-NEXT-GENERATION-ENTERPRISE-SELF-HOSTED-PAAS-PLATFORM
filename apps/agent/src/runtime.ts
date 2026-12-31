@@ -1,4 +1,4 @@
-import type { HealthCheck, TaskPayload, TaskResult } from '@deployos/contracts';
+import { NETWORK_SUBNET, type HealthCheck, type TaskPayload, type TaskResult } from '@deployos/contracts';
 import { createRedactor } from '@deployos/security';
 import { request } from 'node:http';
 import { connect, createServer } from 'node:net';
@@ -88,8 +88,13 @@ const hostPort = (c: Inspect, port: number) => {
   return p ? Number(p) : null;
 };
 
-async function waitHealthy(docker: Docker, name: string, port: number, h: HealthCheck, t: TaskContext) {
+/**
+ * `own` waits for the health check that is part of the container. Port 0 means the program listens on nothing we know
+ * of, such as a queue worker, so it only has to keep running.
+ */
+async function waitHealthy(docker: Docker, name: string, port: number, h: HealthCheck, t: TaskContext, own = false) {
   t.phase('HEALTH_CHECKING');
+  const began = Date.now();
   const deadline = Date.now() + h.timeoutSeconds * 1000;
   const restarts = (await docker.inspect(name))?.RestartCount ?? 0;
   let good = 0,
@@ -100,11 +105,18 @@ async function waitHealthy(docker: Docker, name: string, port: number, h: Health
     if (!c) throw new TaskError('The container was removed while it was starting');
     if (!c.State.Running || c.State.Restarting || c.RestartCount > restarts)
       throw new TaskError(
-        c.State.OOMKilled
-          ? 'The app ran out of memory while starting'
+        c.State.OOMKilled || (await docker.outOfMemory(began)).has(c.Id)
+          ? 'The app ran out of memory while starting. Give it more in its settings and deploy again'
           : // Docker may have started it again already, and then the code is no longer known.
             `The app exited while starting${c.State.Running ? '' : ` (exit code ${c.State.ExitCode})`}`,
       );
+    if (own || !port) {
+      const status = own ? c.State.Health?.Status : 'running';
+      if (own ? status === 'healthy' : ++good >= 5) return;
+      reason = c.State.Health?.Log?.at(-1)?.Output.trim().slice(-200) || 'its own health check has not passed yet';
+      await sleep(1000, t.signal);
+      continue;
+    }
     const published = hostPort(c, port),
       ip = Object.values(c.NetworkSettings.Networks).find((n) => n.IPAddress)?.IPAddress;
     const viaPublished = config.HEALTH_VIA === 'published' && published !== null;
@@ -115,7 +127,11 @@ async function waitHealthy(docker: Docker, name: string, port: number, h: Health
       viaPublished,
     );
     if (failure === null) {
-      if (++good >= 2) return;
+      // Many apps answer before they are ready. An image that can tell is believed, but not waited for without end.
+      const itself = c.State.Health?.Status;
+      const ready = !itself || itself === 'healthy' || itself === 'unhealthy' || Date.now() > deadline - 5000;
+      if (++good >= 2 && ready) return;
+      if (!ready) await sleep(700, t.signal);
       await sleep(300, t.signal);
       continue;
     }
@@ -125,8 +141,22 @@ async function waitHealthy(docker: Docker, name: string, port: number, h: Health
     wait = Math.min(wait * 1.5, 3000);
   }
   throw new TaskError(
-    `The health check did not pass within ${h.timeoutSeconds} seconds: ${reason}. The app must listen on 0.0.0.0 and port ${port}.`,
+    `The health check did not pass within ${h.timeoutSeconds} seconds: ${reason}.${own ? '' : ` The app must listen on 0.0.0.0 and port ${port}.`}`,
   );
+}
+/** Waits for a job that runs once, such as a database migration. Only exit code 0 counts as done. */
+async function waitFinished(docker: Docker, name: string, seconds: number, t: TaskContext) {
+  t.phase('HEALTH_CHECKING');
+  for (const deadline = Date.now() + seconds * 1000; Date.now() < deadline; await sleep(500, t.signal)) {
+    const c = await docker.inspect(name);
+    if (!c) throw new TaskError('The container was removed while it was running');
+    if (c.State.Running) continue;
+    if (c.State.ExitCode === 0) return;
+    throw new TaskError(
+      c.State.OOMKilled ? 'This job ran out of memory' : `This job failed with exit code ${c.State.ExitCode}`,
+    );
+  }
+  throw new TaskError(`This job did not finish within ${Math.round(seconds / 60)} minutes`);
 }
 /** A new volume belongs to root, so an app that runs as another user could not write to it. */
 async function prepareVolumes(docker: Docker, image: string, volumes: string[], signal: AbortSignal) {
@@ -188,12 +218,24 @@ export async function startContainer(
     await docker.pull(p.imageTag);
   }
   await docker.ensureNetwork(p.networkName);
+  if (Object.values(p.env).some((v) => v.includes(NETWORK_SUBNET))) {
+    const subnet = await docker.networkSubnet(p.networkName);
+    for (const [k, v] of Object.entries(p.env)) p.env[k] = v.replaceAll(NETWORK_SUBNET, subnet);
+  }
+  const s = p.stack,
+    aliases = [...new Set([p.alias, ...(s ? [s.name] : [])])];
   for (const m of p.mounts) await docker.ensureVolume(m.volumeName);
   await prepareVolumes(
     docker,
     p.imageTag,
     p.mounts.map((m) => m.volumeName),
     t.signal,
+  );
+  // Images built on s6-overlay start with their own /init, which refuses to run behind another one.
+  const image = await docker.imageStart(p.imageTag);
+  const start = [...(s?.entrypoint ?? []), ...(s?.command ?? []), ...image.command];
+  const ownInit = start.some((w) =>
+    /^(\/init|\/sbin\/init|\/package\/admin\/s6\S*|(\S*\/)?(tini|tini-static|dumb-init|catatonit))$/.test(w),
   );
   for (let attempt = 1; ; attempt++) {
     await docker.remove(p.name);
@@ -205,26 +247,49 @@ export async function startContainer(
         Hostname: p.name.slice(0, 63),
         Env: Object.entries(p.env).map(([k, v]) => `${k}=${v}`),
         Labels: { ...p.labels, 'deployos.secret-keys': p.secretKeys.join(',') },
-        ExposedPorts: { [key]: {} },
+        ...(p.port ? { ExposedPorts: { [key]: {} } } : {}),
+        ...(s?.entrypoint ? { Entrypoint: s.entrypoint } : {}),
+        ...(s?.command ? { Cmd: s.command } : {}),
+        // Checked often while starting, so services that wait for this one are not held up.
+        ...(s?.healthCommand
+          ? {
+              Healthcheck: {
+                Test: s.healthCommand,
+                Interval: 30e9,
+                Timeout: 10e9,
+                Retries: 3,
+                StartPeriod: p.healthCheck.timeoutSeconds * 1e9,
+                StartInterval: 2e9,
+              },
+            }
+          : {}),
+        // The image brings its own check. Asking more often while it starts makes the app live sooner.
+        ...(!s?.healthCommand && !s?.once && p.port && image.checksItself
+          ? { Healthcheck: { StartPeriod: p.healthCheck.timeoutSeconds * 1e9, StartInterval: 2e9 } }
+          : {}),
         ...(p.startCommand ? { Cmd: ['sh', '-c', `exec ${p.startCommand}`] } : {}),
         HostConfig: {
           ...hardening(p.cpu, p.memoryMb),
+          ...(ownInit ? { Init: false } : {}),
+          ...(s?.once ? { RestartPolicy: { Name: 'no' } } : {}),
           NetworkMode: p.networkName,
           PortBindings: port ? { [key]: [{ HostIp: config.BIND_ADDRESS, HostPort: String(port) }] } : {},
           Mounts: p.mounts.map((m) => ({ Type: 'volume', Source: m.volumeName, Target: m.path })),
         },
-        NetworkingConfig: { EndpointsConfig: { [p.networkName]: { Aliases: [p.alias] } } },
+        NetworkingConfig: { EndpointsConfig: { [p.networkName]: { Aliases: aliases } } },
       });
       await docker.start(p.name);
       t.log(`Started ${p.name}${port ? ` on port ${port}` : ''}`);
       try {
-        await waitHealthy(docker, p.name, p.port, p.healthCheck, t);
+        if (s?.once) await waitFinished(docker, p.name, Math.max(p.healthCheck.timeoutSeconds, 1800), t);
+        else await waitHealthy(docker, p.name, p.port, p.healthCheck, t, !!s?.healthCommand);
       } catch (e) {
         await tail(docker, p.name, t);
         await docker.remove(p.name).catch(() => {});
         throw e;
       }
-      t.log('Health check passed');
+      if (s?.once) await tail(docker, p.name, t);
+      t.log(s?.once ? 'Finished successfully' : 'Health check passed');
       return { dockerId: id, hostPort: port };
     } catch (e) {
       // Another process can take the port between the check and the start.
@@ -251,7 +316,7 @@ export async function restartContainer(
   t: TaskContext,
 ): Promise<TaskResult<'container.restart'>> {
   await docker.restart(p.name, 15);
-  await waitHealthy(docker, p.name, p.port, p.healthCheck, t);
+  await waitHealthy(docker, p.name, p.port, p.healthCheck, t, p.ownHealth);
   const c = await docker.inspect(p.name);
   return { dockerId: c!.Id, hostPort: hostPort(c!, p.port) };
 }

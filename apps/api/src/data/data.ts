@@ -24,6 +24,7 @@ export class Data implements OnModuleInit {
     private tasks: AgentTasks,
     private secrets: Secrets,
     private objects: Objects,
+    private billing: Billing,
   ) {}
   onModuleInit() {
     this.tasks.register('database.create', {
@@ -128,6 +129,12 @@ export class Data implements OnModuleInit {
     };
     const names = { containerName: `dos-db-${alias}-${id.slice(0, 8)}`, volumeName: `dos-db-${id}` };
     return this.db.$transaction(async (tx) => {
+      await this.billing.reserve(tx, organizationId, {
+        databases: 1,
+        containers: 1,
+        totalCpu: b.cpu,
+        totalMemoryMb: b.memoryMb,
+      });
       const d = await tx.databaseInstance.create({
         data: {
           id,
@@ -228,6 +235,8 @@ export class Data implements OnModuleInit {
           organizationId: v.organizationId,
           serverId: v.serverId,
           key: `volume-remove:${v.id}:${randomUUID()}`,
+          // Docker refuses while a container that is still stopping uses it.
+          maxAttempts: 8,
         },
       ),
     );
@@ -304,7 +313,6 @@ export class DataController {
   @Can('database.manage', 'project', 'body', 'projectId')
   @Post('databases')
   async create(@Me() me: Actor, @ZBody(CreateDatabase) b: Out<typeof CreateDatabase>) {
-    await this.billing.assertWithin(me.organizationId!, 'databases');
     await this.billing.assertResources(me.organizationId!, b.cpu, b.memoryMb);
     const d = await this.data.createDatabase(me.organizationId!, await this.env(b.projectId, b.environmentId), b);
     await this.audit.record(me, 'database.created', 'database', d.id, { name: d.name, engine: d.engine });
@@ -364,27 +372,41 @@ export class DataController {
     return publicBackup(await this.data.backup({ database: d }));
   }
 
+  @Can('project.read', 'organization')
+  @Get('organizations/:id/volumes')
+  async listVolumes(@Param('id') id: string) {
+    return this.db.volume.findMany({
+      where: { organizationId: id },
+      include: {
+        project: { select: { id: true, name: true } },
+        environment: { select: { name: true } },
+        service: { select: { id: true, name: true } },
+        _count: { select: { backups: true } },
+      },
+      orderBy: { createdAt: 'desc' },
+    });
+  }
   @Can('volume.manage', 'project', 'body', 'projectId')
   @Post('volumes')
   async createVolume(@Me() me: Actor, @ZBody(CreateVolume) b: Out<typeof CreateVolume>) {
-    const [limits, used] = await Promise.all([
-      this.billing.limits(me.organizationId!),
-      this.db.volume.aggregate({ where: { organizationId: me.organizationId! }, _sum: { sizeMb: true } }),
-    ]);
-    if ((used._sum.sizeMb ?? 0) + b.sizeMb > limits.storageMb)
-      throw conflict(`Your plan allows ${limits.storageMb} MB of storage`, 'PLAN_LIMIT');
-    const id = randomUUID();
-    const v = await this.db.volume.create({
-      data: {
-        id,
-        organizationId: me.organizationId!,
-        projectId: b.projectId,
-        environmentId: await this.env(b.projectId, b.environmentId),
-        serverId: await this.data.pickServer(0),
-        name: b.name,
-        sizeMb: b.sizeMb,
-        dockerName: `dos-vol-${id}`,
-      },
+    const id = randomUUID(),
+      organizationId = me.organizationId!,
+      environmentId = await this.env(b.projectId, b.environmentId),
+      serverId = await this.data.pickServer(0);
+    const v = await this.db.$transaction(async (tx) => {
+      await this.billing.reserve(tx, organizationId, { storageMb: b.sizeMb });
+      return tx.volume.create({
+        data: {
+          id,
+          organizationId,
+          projectId: b.projectId,
+          environmentId,
+          serverId,
+          name: b.name,
+          sizeMb: b.sizeMb,
+          dockerName: `dos-vol-${id}`,
+        },
+      });
     });
     await this.audit.record(me, 'volume.created', 'volume', id, { name: b.name });
     return v;

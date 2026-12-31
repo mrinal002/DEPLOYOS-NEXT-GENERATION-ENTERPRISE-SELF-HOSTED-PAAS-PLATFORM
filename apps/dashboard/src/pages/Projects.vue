@@ -32,11 +32,16 @@ const state = (x: any) =>
 <template>
   <div class="mb-6 flex items-center justify-between">
     <h1>Projects</h1>
-    <Btn v-if="s.can('project.write')" kind="primary" @click="open = true"><Plus class="size-4" />New project</Btn>
+    <div v-if="s.can('project.write')" class="flex gap-2">
+      <Btn @click="open = true">Empty project</Btn
+      ><Btn kind="primary" to="/new"><Plus class="size-4" />New project</Btn>
+    </div>
   </div>
   <Load :q="q" v-slot="{ data }">
     <Empty v-if="!data.length" title="No projects yet"
-      >A project groups the services, databases and domains of one product.</Empty
+      >A project groups the services, databases and domains of one product.<template #action
+        ><Btn v-if="s.can('project.write')" to="/new" kind="primary">Deploy from GitHub</Btn></template
+      ></Empty
     >
     <div v-else class="grid gap-4 md:grid-cols-2">
       <RouterLink v-for="p in data" :key="p.id" :to="`/projects/${p.id}`" class="panel p-5 hover:border-line-strong"
@@ -52,7 +57,7 @@ const state = (x: any) =>
       >
     </div>
   </Load>
-  <Modal v-model:open="open" title="New project"
+  <Modal v-model:open="open" title="Empty project"
     ><form class="grid gap-4" @submit.prevent="create.mutate()">
       <Field v-slot="x" label="Name"><input :id="x.id" v-model="f.name" class="input" required maxlength="80" /></Field
       ><Field v-slot="x" label="Description (optional)"

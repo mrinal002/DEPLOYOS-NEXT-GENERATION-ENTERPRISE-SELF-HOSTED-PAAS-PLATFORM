@@ -186,7 +186,7 @@ const tabs = computed(() =>
           </div>
           <p v-if="!s.pushDeploys" class="mt-4 text-ink-2">
             This repository is not connected through GitHub, so pushes do not deploy it.
-            <RouterLink class="link" to="/settings/git">Connect GitHub</RouterLink>
+            <RouterLink class="link" to="/github">Connect GitHub</RouterLink>
           </p>
         </template>
         <DeployList

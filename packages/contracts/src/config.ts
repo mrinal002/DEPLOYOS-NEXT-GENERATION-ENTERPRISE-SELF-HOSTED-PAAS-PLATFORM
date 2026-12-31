@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { StackReport } from './stack.js';
 
 const command = z
   .string()
@@ -28,6 +29,8 @@ export const BuildOverrides = z
       .regex(/^[0-9]+(\.[0-9]+){0,2}$/)
       .optional(),
     port: z.number().int().min(1).max(65535).optional(),
+    /** The app's folder in a workspace. The whole repository is installed, because its packages use each other. */
+    workspace: RepoPath.optional(),
   })
   .strict();
 export type BuildOverrides = z.infer<typeof BuildOverrides>;
@@ -69,5 +72,19 @@ export const DetectionReport = z.object({
   warnings: z.array(z.string()),
   monorepo: z.object({ tool: z.string(), packages: z.array(z.string()) }).nullable(),
   composeServices: z.array(z.object({ name: z.string(), image: z.string().nullable(), build: z.string().nullable() })),
+  /** Apps found in subfolders. `rootDirectory` and `dockerfilePath` are the settings that build each one. */
+  apps: z
+    .array(
+      z.object({
+        path: z.string(),
+        rootDirectory: z.string(),
+        dockerfilePath: z.string().nullable(),
+        language: z.string(),
+        framework: z.string().nullable(),
+      }),
+    )
+    .default([]),
+  /** Everything in the repository's Compose files, when they describe more than one service. */
+  stack: StackReport.nullish(),
 });
 export type DetectionReport = z.infer<typeof DetectionReport>;

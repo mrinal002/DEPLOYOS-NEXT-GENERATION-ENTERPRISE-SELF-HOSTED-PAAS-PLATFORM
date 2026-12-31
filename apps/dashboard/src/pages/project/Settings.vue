@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { reactive, ref } from 'vue';
+import { computed, reactive, ref } from 'vue';
 import { useRouter } from 'vue-router';
 import { del, patch, post } from '@/lib/api';
 import { useSession } from '@/lib/session';
@@ -14,6 +14,10 @@ const s = useSession(),
   envName = ref(''),
   open = ref(false),
   doomed = ref<any>(null);
+const data = computed(() => {
+  const n = (k: number, name: string) => (k ? [`${k} ${name}${k > 1 ? 's' : ''}`] : []);
+  return [...n(p.project.databases.length, 'database'), ...n(p.project.volumes.length, 'volume')].join(' and ');
+});
 const save = useAction(() => patch(`/projects/${p.project.id}`, f), { done: 'Saved' });
 const addEnv = useAction(() => post(`/projects/${p.project.id}/environments`, { name: envName.value }), {
   done: 'Environment created',
@@ -28,10 +32,13 @@ const dropEnv = useAction(() => del(`/environments/${doomed.value.id}`), {
     void router.replace({ query: {} });
   },
 });
-const drop = useAction(() => post(`/projects/${p.project.id}/delete`, { confirm: p.project.name }), {
-  done: 'Project deleted',
-  then: () => router.push('/projects'),
-});
+const drop = useAction(
+  () => post(`/projects/${p.project.id}/delete`, { confirm: p.project.name, deleteData: !!data.value }),
+  {
+    done: 'Project deleted',
+    then: () => router.push('/projects'),
+  },
+);
 </script>
 <template>
   <div class="grid max-w-2xl gap-6">
@@ -71,14 +78,20 @@ const drop = useAction(() => post(`/projects/${p.project.id}/delete`, { confirm:
     </section>
     <section v-if="s.can('project.delete')" class="panel p-5">
       <h2>Delete project</h2>
-      <p class="my-3 text-ink-2">Stops and deletes every service. Delete its databases and volumes first.</p>
+      <p class="my-3 text-ink-2">
+        Stops and deletes every service{{ data ? `, and its ${data} with everything in them` : '' }}.
+      </p>
       <Btn kind="danger" @click="open = true">Delete project</Btn>
     </section>
   </div>
   <Confirm
     v-model:open="open"
     :title="`Delete ${project.name}?`"
-    text="Every service in it stops and is deleted. This cannot be undone."
+    :text="
+      data
+        ? `Every service in it stops and is deleted. Its ${data} and all data in them are deleted for good. This cannot be undone.`
+        : 'Every service in it stops and is deleted. This cannot be undone.'
+    "
     action="Delete project"
     :confirm="project.name"
     :busy="drop.isPending.value"

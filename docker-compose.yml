@@ -103,6 +103,8 @@ services:
   # Runs builds and apps on this server. It has the Docker socket, so treat access to this container as root access.
   agent:
     <<: *hardened
+    # Collects programs that git and Docker leave behind.
+    init: true
     image: ${DEPLOYOS_IMAGE_PREFIX:?}/agent:${DEPLOYOS_VERSION:?}
     network_mode: host
     environment:
