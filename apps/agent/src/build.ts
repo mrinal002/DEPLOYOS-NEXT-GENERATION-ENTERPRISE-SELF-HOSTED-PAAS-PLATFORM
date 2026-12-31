@@ -1,8 +1,8 @@
 import type { TaskPayload, TaskResult } from '@deployos/contracts';
-import { DetectionError, detect } from '@deployos/detection';
+import { DetectionError, detect, findStack } from '@deployos/detection';
 import { createRedactor } from '@deployos/security';
-import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { cpSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { basename, join } from 'node:path';
 import type { TaskContext } from './client.js';
 import { config } from './config.js';
 import type { Docker } from './docker.js';
@@ -60,18 +60,94 @@ function analyse(repo: string, root: string, overrides: TaskPayload<'image.build
 }
 /** While choosing settings, finding apps in subfolders is an answer rather than an error. */
 export function explore(repo: string, root: string, overrides: TaskPayload<'repo.analyze'>['overrides']) {
+  const stack = root ? null : findStack(repoFiles(repo));
   try {
-    if (!root || insideRepo(repo, root)) return detect(repoFiles(repo), root, overrides);
+    if (!root || insideRepo(repo, root)) return { ...detect(repoFiles(repo), root, overrides), stack };
   } catch (e) {
-    if (e instanceof DetectionError && e.report.apps.length) return e.report;
+    if (e instanceof DetectionError && (e.report.apps.length || stack)) return { ...e.report, stack };
   }
   return analyse(repo, root, overrides);
+}
+/** The plan of a service that runs a published image. Only its port has to be known. */
+const imagePlan = (port: number | null): NonNullable<TaskResult<'image.build'>['plan']> => ({
+  language: 'Docker',
+  framework: null,
+  runtimeVersion: null,
+  packageManager: null,
+  installCommand: null,
+  buildCommand: null,
+  startCommand: null,
+  outputDirectory: null,
+  port: port ?? 8080,
+  portSource: port ? 'dockerfile' : 'default',
+  healthCheckPath: null,
+  requiredVariables: [],
+  dockerfile: null,
+  dockerfilePath: 'Dockerfile',
+  recommended: { cpu: 0.5, memoryMb: 512 },
+});
+/** Fetches a published image under this deployment's own tag, with the repository's files added when it needs any. */
+async function takeImage(
+  docker: Docker,
+  p: TaskPayload<'image.build'>,
+  t: TaskContext,
+  dir: string,
+): Promise<TaskResult<'image.build'>> {
+  const { image, files } = p.stack!,
+    options = { signal: t.signal, timeoutMs: p.timeoutSeconds * 1000 };
+  let commit = { sha: p.git.commitSha ?? '', message: '', author: '' };
+  if (files.length) {
+    t.phase('CLONING');
+    commit = await checkout(p.git, join(dir, 'repo'), t.signal, (l) => t.log(l));
+    t.checkedOut(commit);
+  }
+  t.phase('BUILDING');
+  t.log(`Pulling ${image}`);
+  // Always from its registry, so a name can never select an image that another customer built on this server.
+  const pulled = await dockerCli(['pull', '--quiet', image!], options);
+  if (pulled.code !== 0) throw new TaskError(`Could not pull ${image}: ${pulled.stderr.trim().slice(-300)}`, true);
+  if (files.length) {
+    const context = join(dir, 'context');
+    mkdirSync(context, { recursive: true });
+    const lines = [`FROM ${image}`];
+    for (const [i, f] of files.entries()) {
+      const from = insideRepo(join(dir, 'repo'), f.source);
+      if (!from) throw new TaskError(`${f.source} was not found in the repository`);
+      cpSync(from, join(context, String(i)), { recursive: true, verbatimSymlinks: true });
+      lines.push(`COPY ${JSON.stringify([String(i), f.target])}`);
+      t.log(`Added ${basename(f.source)} at ${f.target}`);
+    }
+    writeFileSync(join(context, 'Dockerfile'), lines.join('\n') + '\n');
+    await ensureBuilder();
+    await must(
+      'docker',
+      ['buildx', 'build', '--builder', BUILDER, '--load', '--provenance=false', '--tag', p.imageTag, context],
+      {
+        ...options,
+        what: 'Could not add the repository files to the image',
+      },
+    );
+  } else await must('docker', ['tag', image!, p.imageTag], { ...options, what: 'Could not tag the image' });
+  const imageBytes = await docker.imageSize(p.imageTag);
+  if (p.push) {
+    t.phase('PUSHING');
+    await must('docker', ['push', p.imageTag], { ...options, what: 'Could not push the image' });
+  }
+  return {
+    commitSha: commit.sha,
+    commitMessage: commit.message,
+    commitAuthor: commit.author,
+    imageTag: p.imageTag,
+    imageBytes,
+    plan: imagePlan(p.overrides.port ?? (await docker.imagePort(p.imageTag))),
+    report: { plan: null, evidence: [], warnings: [], monorepo: null, composeServices: [], apps: [] },
+  };
 }
 export async function analyzeRepo(p: TaskPayload<'repo.analyze'>, t: TaskContext): Promise<TaskResult<'repo.analyze'>> {
   const dir = workDir(t.id);
   try {
     const remote = await branches(p.git, t.signal);
-    const commit = await checkout({ ...p.git, branch: p.git.branch || remote.head }, dir, t.signal, () => {});
+    const commit = await checkout({ ...p.git, branch: p.git.branch || remote.head }, dir, t.signal, () => {}, 0, 30000);
     return {
       report: explore(dir, p.rootDirectory, p.overrides),
       commitSha: commit.sha,
@@ -94,6 +170,7 @@ export async function buildImage(
   ]);
   try {
     mkdirSync(dir, { recursive: true });
+    if (p.stack?.image) return await takeImage(docker, p, t, dir);
     t.phase('CLONING');
     t.log(`Cloning ${p.git.url} (${p.git.commitSha?.slice(0, 7) ?? p.git.branch})`);
     const commit = await checkout(p.git, repo, t.signal, (l) => t.log(l));
@@ -125,6 +202,8 @@ export async function buildImage(
     const args = plan.dockerfile
       ? []
       : p.env.filter((v) => !v.secret).flatMap((v) => ['--build-arg', `${v.key}=${v.value}`]);
+    for (const [k, v] of Object.entries(p.stack?.buildArgs ?? {})) args.push('--build-arg', `${k}=${v}`);
+    if (p.stack?.target) args.push('--target', p.stack.target);
     const r = await dockerCli(
       [
         'buildx',
@@ -184,6 +263,8 @@ export async function buildImage(
 }
 /** Picks the useful line out of BuildKit's error output. */
 export function buildError(stderr: string) {
+  if (/cannot allocate memory|ResourceExhausted|heap out of memory|exit code: 137\b/i.test(stderr))
+    return `The build ran out of memory. It may use ${config.BUILD_MEMORY_MB} MB on this server. Use a published image, or build on a server with more memory.`;
   const line = stderr
     .split('\n')
     .reverse()

@@ -235,6 +235,8 @@ export class Data implements OnModuleInit {
           organizationId: v.organizationId,
           serverId: v.serverId,
           key: `volume-remove:${v.id}:${randomUUID()}`,
+          // Docker refuses while a container that is still stopping uses it.
+          maxAttempts: 8,
         },
       ),
     );

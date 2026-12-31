@@ -70,7 +70,7 @@ export async function startProcessEngine(dir: string) {
       b.exit = code ?? 137;
       b.sockets.forEach((x) => x.destroy());
       b.proxy?.close();
-      if (!b.stopped && boxes.has(b.name) && b.restarts < 50)
+      if (b.spec.HostConfig.RestartPolicy?.Name !== 'no' && !b.stopped && boxes.has(b.name) && b.restarts < 50)
         setTimeout(() => {
           if (!b.stopped && boxes.has(b.name)) {
             b.restarts++;

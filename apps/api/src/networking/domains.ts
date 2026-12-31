@@ -31,6 +31,10 @@ export class Domains {
     if (await tx.domain.findFirst({ where: { serviceId: service.id, environmentId, isPlatform: true } })) return;
     const env = await tx.environment.findUniqueOrThrow({ where: { id: environmentId } });
     const label = slugify(`${service.slug}-${project.slug}${env.isProduction ? '' : `-${env.slug}`}`);
+    await this.addPlatformDomain(tx, service.id, project.organizationId, environmentId, label);
+  }
+  /** Gives a service an address below the platform's own domain and returns it. */
+  async addPlatformDomain(tx: Tx, serviceId: string, organizationId: string, environmentId: string, label: string) {
     // Two people can deploy projects with the same names at the same moment. The second one waits and gets a suffix.
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(4204, hashtext(${label}))`;
     const taken = await tx.domain.findFirst({ where: { hostname: `${label}.${this.config.PLATFORM_DOMAIN}` } });
@@ -44,8 +48,8 @@ export class Domains {
     }.${this.config.PLATFORM_DOMAIN}`;
     await tx.domain.create({
       data: {
-        organizationId: project.organizationId,
-        serviceId: service.id,
+        organizationId,
+        serviceId,
         environmentId,
         hostname,
         isPlatform: true,
@@ -53,6 +57,7 @@ export class Domains {
         verifiedAt: new Date(),
       },
     });
+    return hostname;
   }
   async create(actor: Actor, serviceId: string, environmentId: string, hostname: string) {
     const reserved = [this.config.PLATFORM_DOMAIN, new URL(this.config.PUBLIC_URL).hostname];

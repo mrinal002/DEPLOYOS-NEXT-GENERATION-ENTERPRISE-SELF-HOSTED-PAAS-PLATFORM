@@ -7,6 +7,7 @@ import { useSession } from '@/lib/session';
 import { useAction, useGet } from '@/lib/use';
 import Btn from '@/ui/Btn.vue';
 import Field from '@/ui/Field.vue';
+import StackForm from './StackForm.vue';
 import BuildFields, { buildOf, emptyForm, payload } from './BuildFields.vue';
 const route = useRoute(),
   router = useRouter(),
@@ -47,6 +48,7 @@ watch(
 const connect = `/api/v1/auth/github/connect?organizationId=${org}&next=new`;
 const report = computed(() => analysis.value?.report),
   plan = computed(() => report.value?.plan);
+const stackOf = (a: any) => (inProject ? null : a.report.stack);
 let alive = true;
 onUnmounted(() => {
   alive = false;
@@ -81,6 +83,12 @@ async function analyse(first = true) {
       return;
     }
     analysis.value = { ...a, repositoryId };
+    if (stackOf(a))
+      offer.value = {
+        ...analysis.value,
+        stack: a.report.stack,
+        branch: first ? (a.branches[0] ?? 'main') : form.value.branch,
+      };
     if (a.report.apps?.length) apps.value = a.report.apps;
     if (first) {
       form.value.branch = a.branches[0] ?? 'main';
@@ -91,7 +99,7 @@ async function analyse(first = true) {
           .pop() ?? '';
       projectName.value ||= name.value;
       if (a.report.plan) suggest(a.report.plan);
-      else if (a.report.apps.length === 1) await choose(a.report.apps[0]);
+      else if (a.report.apps.length === 1 && !stackOf(a)) await choose(a.report.apps[0]);
     }
   } catch (e) {
     error.value = (e as Error).message;
@@ -118,7 +126,16 @@ async function choose(a: any) {
 const isChosen = (a: any) =>
   form.value.rootDirectory === a.rootDirectory &&
   (form.value.dockerfilePath || 'Dockerfile') === (a.dockerfilePath ?? 'Dockerfile');
+/** The whole project is offered first when the repository describes one. Kept while a single app is looked at. */
+const offer = ref<any>(null),
+  whole = ref(true);
+async function again(branch: string) {
+  Object.assign(form.value, { branch, rootDirectory: '', builder: 'auto', dockerfilePath: '' });
+  await analyse(false);
+}
 const reset = () => {
+  whole.value = true;
+  offer.value = null;
   apps.value = [];
   Object.assign(form.value, { rootDirectory: '', builder: 'auto', dockerfilePath: '' });
   analysis.value = null;
@@ -236,12 +253,28 @@ const deploy = useAction(
         analysing ? 'Reading repository' : 'Continue'
       }}</Btn>
     </form>
-    <form v-if="analysis" class="mt-6 grid gap-6" @submit.prevent="deploy.mutate()">
+    <div v-if="offer" class="mt-6 flex flex-wrap gap-2" role="group" aria-label="What to deploy">
+      <Btn :kind="whole ? 'primary' : undefined" :aria-pressed="whole" @click="whole = true"
+        >Whole project · {{ offer.stack.services.length }} services</Btn
+      ><Btn :kind="whole ? undefined : 'primary'" :aria-pressed="!whole" @click="whole = false">One app only</Btn>
+    </div>
+    <StackForm
+      v-if="offer && whole"
+      :key="offer.id"
+      class="mt-6"
+      :analysis="offer"
+      :organization-id="org"
+      :suggested-name="projectName"
+      @branch="again"
+    />
+    <form v-else-if="analysis" class="mt-6 grid gap-6" @submit.prevent="deploy.mutate()">
       <section v-if="apps.length" class="panel grid gap-3 p-5">
         <h2>{{ apps.length === 1 ? 'The app is in a subfolder' : `This repository has ${apps.length} apps` }}</h2>
         <p v-if="apps.length > 1" class="text-ink-2">
-          Choose one to deploy. Add the others to the same project afterwards. Apps that work together usually also need
-          a database and settings that point at each other, which the repository's own documentation lists.
+          Choose one to deploy, and add the others to the same project afterwards.
+          <template v-if="!offer"
+            >Apps that work together usually also need a database and settings that point at each other.</template
+          >
         </p>
         <div class="flex flex-wrap gap-2">
           <Btn

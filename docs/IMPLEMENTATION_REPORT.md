@@ -65,7 +65,10 @@ See [SECURITY.md](SECURITY.md). Four problems were found and fixed; one moderate
 
 **Builds and Git**
 
-- Compose files are detected and reported, but not deployed as a group.
+- Compose files are translated, not run. Host mounts, privileged mode, devices, host networking, `extends`, profiles, one-time jobs and volumes shared by several services are left out, and the form says so.
+- Projects put together from apps are a best guess. Database migrations, third-party keys and addresses fixed in server
+  code still need the owner.
+- All services of a Compose project must fit on one server, because they share a network there.
 - Submodules are fetched only from the repository's own Git host and without its token, so private ones are left out.
 - A monorepo build sees only the chosen root directory.
 - Repositories added by URL do not deploy on push. That needs the GitHub App.

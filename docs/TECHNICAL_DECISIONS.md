@@ -33,3 +33,22 @@
 19. **Tenant keys are enforced by the database.** Composite foreign keys make it impossible to store, for example, a
     deployment whose organization differs from its project's.
 20. **Administrator permissions are a list on the user**, checked per route, for the same reason as decision 9.
+21. **Compose files are translated into ordinary services.** Running them as they are would let a repository mount the
+    server's files or its Docker socket. Translated services get the same limits, logs, rollback and hardening as any
+    other. The Compose name is kept as a second network name, so the repository's own settings work unchanged.
+22. **Published images come from a list of registries** (`IMAGE_REGISTRIES`), and are always pulled. A name can therefore
+    never reach an address in the server's network or select an image that another customer built.
+23. **Without a Compose file, a project is put together from its apps.** A small proxy gives the site and its API one
+    address (`/_server/` reaches the API), because fixed CORS lists and `http://localhost` addresses in the code would
+    otherwise break it. Secrets that only the app knows are generated. Other companies' keys are left empty and named.
+24. **Workspace apps are built from the whole repository.** Installing happens once at the top, then the packages an app
+    imports are built in order, then the app. Shared packages are never deployed on their own, and an app that opens no
+    port runs as a background worker.
+25. **One-time jobs are services that finish.** A Compose migration runs without restarts, exit code 0 makes its
+    deployment active, and services that need it wait for that, also on later updates.
+26. **A volume has one owner, and others in the project may share it.** Sharing is stored in the service's stack settings,
+    so deleting and backing up still deal with one volume.
+27. **Less protection needs consent.** A project that expects a VPN client only runs without it after the user agrees.
+    Monitoring tools get no public address by default, because many have no login.
+28. **Only what can serve or work in the background is an app.** Desktop programs, phone apps and libraries are refused
+    during analysis, before anything is created.

@@ -1,5 +1,7 @@
-import type { BuildOverrides, BuildPlan, DetectionReport } from '@deployos/contracts';
+import type { BuildOverrides, BuildPlan, DetectionReport, StackReport } from '@deployos/contracts';
 import { parse as parseYaml } from 'yaml';
+import { appsStack, type App } from './apps.js';
+import { composeStack, isInfrastructure } from './compose.js';
 import { renderDockerfile } from './dockerfile.js';
 
 /** Read-only view of a repository. `read` returns null for missing files and must not follow links outside it. */
@@ -69,6 +71,12 @@ const draft = (d: Partial<Draft> & Pick<Draft, 'base' | 'language'>): Draft => (
   ...d,
 });
 
+/** The port of a program that always listens on the same one, whatever PORT says. */
+function fixedPort(source: string | null) {
+  if (!source || /env\.PORT|env\[['"]PORT/.test(source)) return null;
+  const m = /\.listen\(\s*(\d{4,5})\b/.exec(source) ?? /\bport\s*[:=]\s*(\d{4,5})\b/i.exec(source);
+  return m && Number(m[1]) < 65536 ? Number(m[1]) : null;
+}
 function node(c: Ctx): Draft | null {
   const raw = c.read('package.json');
   if (raw === null) return null;
@@ -80,22 +88,26 @@ function node(c: Ctx): Draft | null {
   const deps = { ...pkg.devDependencies, ...pkg.dependencies };
   const scripts = pkg.scripts ?? {};
   c.note('package.json', 'Node.js project');
-  const lock = (['pnpm-lock.yaml', 'yarn.lock', 'package-lock.json', 'npm-shrinkwrap.json'] as const).find((f) =>
-    c.has(f),
-  );
-  const declared = /^(pnpm|yarn|npm)@/.exec(pkg.packageManager ?? '')?.[1];
-  const pm = declared ?? (lock?.startsWith('pnpm') ? 'pnpm' : lock?.startsWith('yarn') ? 'yarn' : 'npm');
+  const lock = (
+    ['pnpm-lock.yaml', 'yarn.lock', 'package-lock.json', 'npm-shrinkwrap.json', 'bun.lock', 'bun.lockb'] as const
+  ).find((f) => c.has(f));
+  const declared = /^(pnpm|yarn|npm|bun)@/.exec(pkg.packageManager ?? '')?.[1];
+  const pm =
+    declared ??
+    (lock?.startsWith('pnpm') ? 'pnpm' : lock?.startsWith('yarn') ? 'yarn' : lock?.startsWith('bun') ? 'bun' : 'npm');
   if (lock) c.note(lock, `${pm} lockfile`);
   else c.warn('No lockfile found, so dependency versions may change between builds');
   const berry = pm === 'yarn' && (/^yarn@[2-9]/.test(pkg.packageManager ?? '') || c.has('.yarnrc.yml'));
   const installCommand =
-    pm === 'pnpm'
-      ? `pnpm install${lock ? ' --frozen-lockfile' : ''}`
-      : pm === 'yarn'
-        ? `yarn install${lock ? (berry ? ' --immutable' : ' --frozen-lockfile') : ''}`
-        : lock
-          ? 'npm ci'
-          : 'npm install';
+    pm === 'bun'
+      ? `bun install${lock ? ' --frozen-lockfile' : ''}`
+      : pm === 'pnpm'
+        ? `pnpm install${lock ? ' --frozen-lockfile' : ''}`
+        : pm === 'yarn'
+          ? `yarn install${lock ? (berry ? ' --immutable' : ' --frozen-lockfile') : ''}`
+          : lock
+            ? 'npm ci'
+            : 'npm install';
   const run = (s: string) => (pm === 'npm' ? `npm run ${s}` : `${pm} ${s === 'start' ? 'start' : `run ${s}`}`);
   const base = {
     base: 'node' as const,
@@ -104,7 +116,16 @@ function node(c: Ctx): Draft | null {
     installCommand,
     hasLockfile: !!lock,
     runtimeVersion: version(c.read('.nvmrc') ?? c.read('.node-version') ?? pkg.engines?.node, '22'),
-    buildCommand: scripts.build ? run('build') : null,
+    buildCommand:
+      [
+        // Its client is code that has to be generated, and installing a workspace does not do that.
+        c.has('prisma/schema.prisma') &&
+          !/prisma generate/.test(Object.values(scripts).join('\n')) &&
+          'npx prisma generate',
+        scripts.build && run('build'),
+      ]
+        .filter(Boolean)
+        .join(' && ') || null,
     startCommand: scripts.start ? run('start') : null,
   };
   const is = (framework: string, dep: string) => c.note('package.json', `${framework} (${dep})`);
@@ -189,15 +210,22 @@ function node(c: Ctx): Draft | null {
     return spa(framework, 'vite', 'dist');
   }
   if (server) is(server, server);
-  const entry =
-    base.startCommand ??
-    (pkg.main && c.has(pkg.main)
-      ? `node ${pkg.main}`
-      : (['server.js', 'index.js', 'app.js', 'src/index.js'].filter(c.has).map((f) => `node ${f}`)[0] ?? null));
+  const file = [
+    pkg.main,
+    // What developers start is the same program, only with a watcher around it.
+    /(?:nodemon|node|tsx|ts-node(?:-dev)?)\s+(?:watch\s+|--?[\w-]+(?:=\S+)?\s+)*([\w./-]+\.[cm]?[jt]s)\b/.exec(
+      `${scripts.start ?? ''}\n${scripts.dev ?? ''}\n${scripts.serve ?? ''}`,
+    )?.[1],
+    ...['server', 'index', 'app', 'main'].flatMap((f) => [`${f}.js`, `src/${f}.js`, `${f}.mjs`, `src/${f}.mjs`]),
+    ...['server', 'index', 'app', 'main'].flatMap((f) => [`src/${f}.ts`, `${f}.ts`]),
+  ]
+    .map((f) => f?.replace(/^\.\//, ''))
+    .find((f): f is string => !!f && /^[\w./-]+$/.test(f) && c.has(f));
+  const entry = base.startCommand ?? (file ? (/ts$/.test(file) ? `npx --yes tsx ${file}` : `node ${file}`) : null);
   return draft({
     ...base,
     framework: server ? server[0]!.toUpperCase() + server.slice(1) : null,
-    frameworkPort: 3000,
+    frameworkPort: fixedPort(file ? c.read(file) : null) ?? 3000,
     startCommand: entry,
   });
 }
@@ -353,11 +381,16 @@ function rust(c: Ctx): Draft | null {
     recommended: { cpu: 0.25, memoryMb: 256 },
   });
 }
+const at = (root: string, p: string) => (root ? `${root}/${p}` : p);
 function java(c: Ctx): Draft | null {
   const maven = c.read('pom.xml');
   const gradleFile = ['build.gradle.kts', 'build.gradle'].find(c.has);
   if (maven === null && !gradleFile) return null;
   const text = maven ?? c.read(gradleFile!) ?? '';
+  // A parent that only lists its modules builds nothing to start.
+  if (/<packaging>\s*pom\s*</.test(text)) return null;
+  const modules = /\binclude\b/.test(c.read('settings.gradle') ?? c.read('settings.gradle.kts') ?? '');
+  if (maven === null && modules && !c.files.list().some((f) => f.startsWith(at(c.root, 'src/main/')))) return null;
   c.note(maven !== null ? 'pom.xml' : gradleFile!, maven !== null ? 'Maven project' : 'Gradle project');
   const spring = /spring-boot|org\.springframework\.boot/.test(text);
   const v =
@@ -385,13 +418,42 @@ function java(c: Ctx): Draft | null {
     recommended: { cpu: 1, memoryMb: 1024 },
   });
 }
+/** What a .NET project is for. Only servers and background services can run here. */
+export function dotnetKind(text: string): 'web' | 'worker' | 'desktop' | 'library' {
+  if (
+    /<UseWPF>\s*true|<UseWindowsForms>\s*true|<UseMaui>\s*true|-(windows|android|ios|maccatalyst)|WinExe|VSSDK/i.test(
+      text,
+    )
+  )
+    return 'desktop';
+  if (/IsAspireHost|Aspire\.AppHost|IsTestProject|Microsoft\.NET\.Test\.Sdk|<OutputType>\s*Library/i.test(text))
+    return 'library';
+  if (/Sdk="Microsoft\.NET\.Sdk\.Web"/.test(text)) return 'web';
+  if (/Sdk="Microsoft\.NET\.Sdk\.Worker"/.test(text)) return 'worker';
+  return /<OutputType>\s*Exe/i.test(text) && /Microsoft\.Extensions\.Hosting|Quartz|Hangfire|MassTransit/.test(text)
+    ? 'worker'
+    : 'library';
+}
 function dotnet(c: Ctx): Draft | null {
+  const rank = { web: 0, worker: 1, desktop: 9, library: 9 };
   const proj = c.files
     .list()
     .filter((f) => inRoot(f, c.root))
     .map((f) => f.slice(c.root ? c.root.length + 1 : 0))
-    .filter((f) => /\.csproj$/.test(f) && f.split('/').length <= 3 && /^[\w.\-/]+$/.test(f))
-    .sort((a, b) => Number(/test/i.test(a)) - Number(/test/i.test(b)) || a.length - b.length)[0];
+    .filter(
+      (f) =>
+        /\.csproj$/.test(f) &&
+        f.split('/').length <= 3 &&
+        /^[\w.\-/]+$/.test(f) &&
+        !/(^|[/._-])tests?([/._-]|$)/i.test(f) &&
+        !f
+          .split('/')
+          .slice(0, -1)
+          .some((x) => NOT_AN_APP.test(x)),
+    )
+    .map((f) => ({ f, rank: rank[dotnetKind(c.read(f) ?? '')] }))
+    .filter((x) => x.rank < 9)
+    .sort((a, b) => a.rank - b.rank || a.f.length - b.f.length)[0]?.f;
   if (!proj) return null;
   c.note(proj, '.NET project');
   const text = c.read(proj) ?? '';
@@ -404,8 +466,14 @@ function dotnet(c: Ctx): Draft | null {
   return draft({
     base: 'dotnet',
     language: '.NET',
-    framework: /Sdk\.Web/.test(text) ? 'ASP.NET Core' : null,
-    runtimeVersion: version(/<TargetFramework>net([^<]+)/.exec(text)?.[1], '8.0', 2),
+    framework: dotnetKind(text) === 'web' ? 'ASP.NET Core' : null,
+    runtimeVersion: version(
+      (/<TargetFrameworks?>net(\d[^<;]*)/.exec(text) ??
+        /<TargetFrameworks?>net(\d[^<;]*)/.exec(c.files.read('Directory.Build.props') ?? '') ??
+        /"version"\s*:\s*"(\d+\.\d+)/.exec(c.files.read('global.json') ?? ''))?.[1],
+      '8.0',
+      2,
+    ),
     packageManager: 'nuget',
     installCommand: `dotnet restore ${proj}`,
     buildCommand: `dotnet publish ${proj} -c Release -o /out`,
@@ -470,7 +538,7 @@ const MARKER =
   /^(package\.json|Dockerfile|pyproject\.toml|requirements\.txt|Pipfile|manage\.py|composer\.json|index\.php|go\.mod|Cargo\.toml|pom\.xml|build\.gradle(\.kts)?|Gemfile|index\.html|[^/]+\.csproj)$/;
 /** Folders that hold tooling, samples or infrastructure rather than something a visitor opens. */
 const NOT_AN_APP =
-  /^(\..*|node_modules|vendor|tests?|__tests__|e2e|examples?|samples?|fixtures|docs?|docker|deploy|deployment|infra|infrastructure|scripts|tools|packages?-lock|dist|build|out|target|public|static|assets)$/i;
+  /^(\..*|node_modules|vendor|tests?|__tests__|e2e|examples?|samples?|fixtures|docs?|docker|deploy|deployment|infra|infrastructure|scripts|tools|packages?-lock|dist|build|out|target|public|static|assets|benchmarks?|playgrounds?|templates?|extra|contrib|src-tauri|cli|sdks?|wwwroot|.*[-_.](tests?|e2e|examples?|samples?))$/i;
 /** Whether a Dockerfile was written to be built from the repository's top folder instead of its own. */
 function needsTopContext(files: RepoFiles, dir: string, dockerfile: string) {
   const all = files.list();
@@ -498,7 +566,12 @@ function findApps(files: RepoFiles, root: string): DetectionReport['apps'] {
     if (!inRoot(f, root)) continue;
     const parts = f.slice(root ? root.length + 1 : 0).split('/'),
       name = parts.pop()!;
-    if (parts.length >= 1 && parts.length <= 3 && MARKER.test(name) && !parts.some((p) => NOT_AN_APP.test(p)))
+    if (
+      parts.length >= 1 &&
+      parts.length <= 3 &&
+      MARKER.test(name) &&
+      !parts.some((p, i) => NOT_AN_APP.test(p) && !(/^docs?$/i.test(p) && parts[i - 1] === 'apps'))
+    )
       dirs.add([...(root ? [root] : []), ...parts].join('/'));
   }
   const apps: DetectionReport['apps'] = [];
@@ -516,7 +589,10 @@ function findApps(files: RepoFiles, root: string): DetectionReport['apps'] {
     };
     const d = detectStack(c, [], []),
       dockerfile = c.read('Dockerfile');
-    if (dockerfile === null && !(d && runnable(d))) continue;
+    if (dockerfile === null && (!(d && runnable(d)) || notHosted(c, isWorkspace(files)))) continue;
+    // An image that only carries files for another image. It has nothing to run.
+    const last = dockerfile?.split(/^(?=\s*FROM\s)/im).at(-1) ?? '';
+    if (/^\s*FROM\s+scratch\b/i.test(last) && !/^\s*(CMD|ENTRYPOINT)\b/im.test(last)) continue;
     const top = dockerfile !== null && needsTopContext(files, dir, dockerfile);
     apps.push({
       path: dir,
@@ -527,6 +603,106 @@ function findApps(files: RepoFiles, root: string): DetectionReport['apps'] {
     });
   }
   return apps;
+}
+/** Why a repository cannot run on a server, when that is clear from what is in it. */
+export function unsuitable(files: RepoFiles): string | null {
+  const all = files.list();
+  const projects = all.filter((f) => f.endsWith('.csproj')).slice(0, 200);
+  const kinds = projects
+    .filter((f) => !f.split('/').some((x) => NOT_AN_APP.test(x)))
+    .map((f) => dotnetKind(files.read(f) ?? ''));
+  if (kinds.includes('desktop') && !kinds.includes('web'))
+    return 'This is a program for Windows, not a website or server. It needs a Windows desktop, so it cannot run on this server.';
+  if (projects.length && !kinds.some((k) => k === 'web' || k === 'worker'))
+    return 'This is a .NET library or tool. It has no website or server to start.';
+  const p = json<PackageJson>(files.read('package.json')),
+    deps = { ...p?.dependencies, ...p?.devDependencies };
+  if (
+    deps.expo ||
+    deps['react-native'] ||
+    all.some((f) => /(^|\/)(AndroidManifest\.xml|Podfile|pubspec\.yaml)$/.test(f))
+  )
+    return 'This is an app for phones. It runs on a phone, not on a server.';
+  if (deps.electron || all.some((f) => /(^|\/)tauri\.conf\.json$/.test(f)))
+    return 'This is a desktop program. It runs on a computer with a screen, not on a server.';
+  return null;
+}
+/** A package that others import, or an app for phones and desktops. Neither can be opened on a server. */
+function notHosted(c: Ctx, workspace: boolean) {
+  const cargo = c.read('Cargo.toml');
+  if (cargo !== null) return !c.has('src/main.rs') && !/\[\[bin\]\]/.test(cargo);
+  if (/^module\s+\S*(terraform-provider|\/sdk|-client)/m.test(c.read('go.mod') ?? '')) return true;
+  const build = c.read('pom.xml') ?? c.read('build.gradle.kts') ?? c.read('build.gradle');
+  // A module that others use. Something that starts has a plugin that packs it with all it needs.
+  if (build !== null)
+    return !/spring-boot-maven-plugin|org\.springframework\.boot|quarkus|micronaut|shade|jib|shadow|application|assembly|war</.test(
+      build,
+    );
+  const p = json<PackageJson & { module?: string; exports?: unknown }>(c.read('package.json'));
+  if (!p) return false;
+  const deps = { ...p.dependencies, ...p.devDependencies };
+  if (deps.expo || deps['react-native'] || deps.electron) return true;
+  const imported = !!(p.main || p.module || p.exports);
+  if (deps.vite && imported && !c.has('index.html')) return true;
+  const server = ['express', 'fastify', 'koa', '@hapi/hapi', 'hono', '@nestjs/core', 'next', 'nuxt'].some(
+    (d) => p.dependencies?.[d],
+  );
+  if (workspace && /(^|\/)(packages|libs?)\//.test(`${c.root}/`) && !p.scripts?.start) return true;
+  return workspace && !server && !p.scripts?.start && !p.scripts?.dev && !c.has('index.html');
+}
+const isWorkspace = (files: RepoFiles) =>
+  files.has('pnpm-workspace.yaml') || !!json<PackageJson>(files.read('package.json'))?.workspaces;
+/** Installs the whole workspace, builds the packages this app imports and then the app, and starts it in its own folder. */
+function inWorkspace(c: Ctx, app: Draft, dir: string): Draft {
+  const top = node({ ...c, note: () => {}, warn: () => {} });
+  if (!top) return app;
+  const packages = new Map<string, { dir: string; pkg: PackageJson }>();
+  for (const f of c.files
+    .list()
+    .filter((f) => /^(?!.*node_modules)[\w.@/+-]+\/package\.json$/.test(f))
+    .slice(0, 500)) {
+    const pkg = json<PackageJson & { name?: string }>(c.files.read(f));
+    if (pkg?.name) packages.set(pkg.name, { dir: f.slice(0, -'/package.json'.length), pkg });
+  }
+  const steps: string[] = [],
+    seen = new Set<string>();
+  const run = (at: string, command: string) => `(cd ${at} && ${command})`;
+  const visit = (pkg: PackageJson | null) => {
+    for (const n of Object.keys({ ...pkg?.dependencies, ...pkg?.devDependencies })) {
+      const p = packages.get(n);
+      if (!p || seen.has(n)) continue;
+      seen.add(n);
+      visit(p.pkg);
+      const made = node({
+        ...c,
+        root: p.dir,
+        has: (x) => c.files.has(`${p.dir}/${x}`),
+        read: (x) => c.files.read(`${p.dir}/${x}`),
+        note: () => {},
+        warn: () => {},
+      });
+      if (made?.buildCommand)
+        steps.push(run(p.dir, made.buildCommand.replace(/\b(npm|yarn|pnpm|bun) run\b/g, `${top.packageManager} run`)));
+    }
+  };
+  visit(json<PackageJson>(c.files.read(`${dir}/package.json`)));
+  const own = (command: string) =>
+    command.replace(
+      /\b(npm|yarn|pnpm|bun) (run|start)\b/g,
+      (_m, _p, verb: string) =>
+        `${top.packageManager} ${verb === 'start' && top.packageManager === 'bun' ? 'run start' : verb}`,
+    );
+  if (app.buildCommand) steps.push(run(dir, own(app.buildCommand)));
+  return {
+    ...app,
+    packageManager: top.packageManager,
+    hasLockfile: top.hasLockfile,
+    installCommand: top.installCommand,
+    runtimeVersion: c.files.has(`${dir}/.nvmrc`) ? app.runtimeVersion : top.runtimeVersion,
+    buildCommand: steps.join(' && ') || null,
+    startCommand: app.startCommand && `sh -c ${JSON.stringify(`cd ${dir} && exec ${own(app.startCommand)}`)}`,
+    outputDirectory: app.outputDirectory && `${dir}/${app.outputDirectory}`,
+  };
 }
 const inRoot = (f: string, root: string) => !root || f.startsWith(`${root}/`);
 
@@ -585,7 +761,7 @@ export function detect(files: RepoFiles, rootDirectory = '', o: BuildOverrides =
         });
       c.note(composeFile, `Docker Compose with ${composeServices.length} service(s)`);
       warnings.push(
-        'Compose files are not run directly. Create one DeployOS service or database for each Compose service.',
+        'This deploys one app. To run everything in the Compose file together, deploy the whole project instead.',
       );
     } catch {
       warnings.push(`${composeFile} could not be parsed`);
@@ -606,6 +782,7 @@ export function detect(files: RepoFiles, rootDirectory = '', o: BuildOverrides =
   /** Nothing starts in this folder. The apps below it are the answer when there are any. */
   const nothingHere = (message: string) => {
     const apps = findApps(files, root);
+    if (!apps.length) message = unsuitable(files) ?? message;
     return new DetectionError(
       apps.length
         ? `This repository keeps its ${apps.length === 1 ? 'app' : `${apps.length} apps`} in ${apps.length === 1 ? 'a subfolder' : 'subfolders'}. Set the root directory: ${apps
@@ -621,7 +798,38 @@ export function detect(files: RepoFiles, rootDirectory = '', o: BuildOverrides =
   const dockerfile = c.read(dockerfilePath);
   if (o.builder === 'dockerfile' && dockerfile === null)
     throw new DetectionError(`${at(dockerfilePath)} was not found`, report(null));
-  const d = detectStack(c, evidence, warnings);
+  let d: Draft | null;
+  if (o.workspace) {
+    const dir = o.workspace;
+    d = detectStack(
+      { ...c, root: dir, has: (p) => files.has(`${dir}/${p}`), read: (p) => files.read(`${dir}/${p}`) },
+      evidence,
+      warnings,
+    );
+    if (d?.base === 'node') d = inWorkspace(c, d, dir);
+    if (d?.base === 'dotnet') {
+      const from = (command: string | null) => command && command.replace(/(dotnet \w+ )(\S+\.csproj)/, `$1${dir}/$2`);
+      d = { ...d, installCommand: from(d.installCommand), buildCommand: from(d.buildCommand) };
+    }
+    if (d?.base === 'rust') {
+      const name = /\[package\][^[]*?name\s*=\s*"([\w-]+)"/s.exec(files.read(`${dir}/Cargo.toml`) ?? '')?.[1];
+      const locked = files.has('Cargo.lock');
+      d = { ...d, hasLockfile: locked, buildCommand: `cargo build --release${locked ? ' --locked' : ''} -p ${name}` };
+    }
+    if (d?.base === 'java')
+      d =
+        d.packageManager === 'maven'
+          ? {
+              ...d,
+              buildCommand: `${c.has('mvnw') ? 'sh ./mvnw' : 'mvn'} -B -DskipTests -pl ${dir} -am package`,
+              outputDirectory: `${dir}/target`,
+            }
+          : {
+              ...d,
+              buildCommand: `${c.has('gradlew') ? 'sh ./gradlew' : 'gradle'} --no-daemon :${dir.replace(/\//g, ':')}:build -x test`,
+              outputDirectory: `${dir}/build/libs`,
+            };
+  } else d = detectStack(c, evidence, warnings);
 
   if (dockerfile !== null && (o.builder === 'dockerfile' || !hasBuildOverrides(o))) {
     c.note(dockerfilePath, 'Dockerfile');
@@ -668,4 +876,89 @@ export function detect(files: RepoFiles, rootDirectory = '', o: BuildOverrides =
   });
 }
 const hasBuildOverrides = (o: BuildOverrides) =>
-  !!(o.installCommand || o.buildCommand || o.outputDirectory || o.runtimeVersion);
+  !!(o.workspace || o.installCommand || o.buildCommand || o.outputDirectory || o.runtimeVersion);
+
+/** Everything a repository needs to run as one project: from its Compose files, or put together from its apps. */
+export function findStack(files: RepoFiles): StackReport | null {
+  const compose = composeStack(files);
+  // Many repositories only keep the developer's database in a Compose file, and not the project itself.
+  const whole = !!compose?.services.some((s) => s.dockerfilePath !== null || !isInfrastructure(s.image ?? ''));
+  if (compose && whole) return compose;
+  const plan = (root: string, o: BuildOverrides) => {
+    try {
+      return detect(files, root, o).plan;
+    } catch {
+      return null;
+    }
+  };
+  const auto = { builder: 'auto' } as const,
+    workspace = isWorkspace(files),
+    top = plan('', auto),
+    scripts = json<PackageJson>(files.read('package.json'))?.scripts ?? {};
+  const below = findApps(files, '');
+  // A top folder that only starts the apps below it is not an app itself.
+  const starts =
+    /\b(turbo|nx|lerna|concurrently|npm-run-all|run-p|wsrun)\b|--(prefix|filter|workspace|cwd)\b|\bcd /.test(
+      scripts.start ?? '',
+    );
+  // The first web project of a .NET solution is also in the list below.
+  const root =
+    top && !(below.length && (workspace || starts || (top.language === '.NET' && !top.dockerfilePath)))
+      ? [
+          {
+            path: '',
+            rootDirectory: '',
+            dockerfilePath: top.dockerfilePath,
+            language: top.language,
+            framework: top.framework,
+          },
+        ]
+      : [];
+  // An app at the top often builds and serves the one below it. Otherwise that one is an app of its own.
+  const served = (dir: string) =>
+    Object.values(scripts).some((x) => new RegExp(`(^|[\\s/="'])${dir.replace(/[^\w/-]/g, '.')}([\\s/"']|$)`).test(x));
+  const found = !root.length
+    ? below
+    : root[0]!.dockerfilePath
+      ? root
+      : [...root, ...below.filter((a) => (a.language !== 'Static' || a.dockerfilePath) && !served(a.path))];
+  const lost: string[] = [];
+  const apps = found.flatMap((a): App[] => {
+    const own = ['pnpm-lock.yaml', 'yarn.lock', 'package-lock.json', 'bun.lock', 'bun.lockb'].some((f) =>
+      files.has(`${a.path}/${f}`),
+    );
+    // .NET projects and Java modules use code and settings from the folders next to them.
+    const solution =
+      a.language === '.NET' ||
+      (a.language === 'Rust' && /^\[workspace\]/m.test(files.read('Cargo.toml') ?? '')) ||
+      (a.language === 'Java' &&
+        (/<modules>/.test(files.read('pom.xml') ?? '') ||
+          ['settings.gradle', 'settings.gradle.kts'].some((f) => files.has(f))));
+    const member = solution
+      ? a.dockerfilePath || !a.path
+        ? null
+        : a.path
+      : workspace && a.path && !a.dockerfilePath && !own && files.has(`${a.path}/package.json`)
+        ? a.path
+        : null;
+    const p = member
+      ? plan('', { ...auto, workspace: member })
+      : plan(a.rootDirectory, a.dockerfilePath ? { builder: 'dockerfile', dockerfilePath: a.dockerfilePath } : auto);
+    if (!p) {
+      lost.push(a.path);
+      return [];
+    }
+    return [
+      {
+        ...a,
+        rootDirectory: member ? '' : a.rootDirectory,
+        workspace: member,
+        port: p.port,
+        startCommand: p.dockerfile ? p.startCommand : null,
+        memoryMb: p.recommended.memoryMb,
+        cpu: p.recommended.cpu,
+      },
+    ];
+  });
+  return appsStack(files, apps, lost);
+}

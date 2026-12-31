@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { BuildOverrides, DetectionReport, HealthCheck, PlanSchema } from './config.js';
+import { ServiceStack } from './stack.js';
 
 export const AGENT_ROLES = ['build', 'runtime'] as const;
 export const AgentRole = z.enum(AGENT_ROLES);
@@ -75,6 +76,7 @@ export const TASKS = {
       push: z.boolean(),
       timeoutSeconds: z.number(),
       env: z.array(z.object({ key: z.string(), value: z.string(), secret: z.boolean() })),
+      stack: ServiceStack.nullish(),
     }),
     result: z.object({
       commitSha: z.string(),
@@ -95,6 +97,8 @@ export const TASKS = {
       pull: z.boolean(),
       networkName: z.string(),
       alias: z.string(),
+      /** The Compose name, entrypoint, command and health check of a service that came from a Compose file. */
+      stack: ServiceStack.nullish(),
       port: z.number(),
       publish: z.boolean(),
       cpu: z.number(),
@@ -115,7 +119,12 @@ export const TASKS = {
   },
   'container.restart': {
     role: 'runtime',
-    payload: z.object({ name: z.string(), port: z.number(), healthCheck: HealthCheck }),
+    payload: z.object({
+      name: z.string(),
+      port: z.number(),
+      healthCheck: HealthCheck,
+      ownHealth: z.boolean().default(false),
+    }),
     result: z.object({ dockerId: z.string(), hostPort: z.number().nullable() }),
   },
   'image.remove': {

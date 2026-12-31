@@ -32,7 +32,7 @@ Connect to `wss://deploy.example.com/api/v1/ws` from the dashboard's origin with
 
 Channels are `org:ID`, `service:ID` and `deployment:ID`, up to 50 per connection. Messages look like `{ "channel": "…", "data": { "type": "…" } }`. Send `unsubscribe` to stop. Live messages can be missed while disconnected, so read the current state from the REST API after reconnecting.
 
-## Endpoints (180)
+## Endpoints (182)
 
 ### Authentication
 
@@ -90,6 +90,8 @@ Channels are `org:ID`, `service:ID` and `deployment:ID`, up to 50 per connection
 | `GET`    | `/api/v1/projects/{id}`               |
 | `PATCH`  | `/api/v1/projects/{id}`               |
 | `POST`   | `/api/v1/projects/{id}/delete`        |
+| `POST`   | `/api/v1/projects/{id}/deploy`        |
+| `POST`   | `/api/v1/stacks`                      |
 | `POST`   | `/api/v1/projects/{id}/environments`  |
 | `DELETE` | `/api/v1/environments/{id}`           |
 | `POST`   | `/api/v1/services`                    |

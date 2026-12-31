@@ -3,7 +3,9 @@ import { Plus } from 'lucide-vue-next';
 import { computed, defineAsyncComponent } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { useSession } from '@/lib/session';
-import { useGet } from '@/lib/use';
+import { useAction, useGet } from '@/lib/use';
+import { post } from '@/lib/api';
+import { toast } from 'vue-sonner';
 import Btn from '@/ui/Btn.vue';
 import Load from '@/ui/Load.vue';
 import Tabs from '@/ui/Tabs.vue';
@@ -14,6 +16,12 @@ const route = useRoute(),
   id = computed(() => String(route.params.id)),
   tab = computed(() => String(route.params.tab || 'overview'));
 const q = useGet<any>(() => `/projects/${id.value}`, 15000);
+const deployAll = useAction(() => post(`/projects/${id.value}/deploy`), {
+  then: (r) => {
+    for (const e of r.errors) toast.error(e);
+    if (r.deployments.length) toast.success(`${r.deployments.length} deployments started`);
+  },
+});
 const TABS: Record<string, any> = {
   overview: ['Overview', defineAsyncComponent(() => import('./project/Services.vue'))],
   architecture: ['Architecture', defineAsyncComponent(() => import('./project/Architecture.vue'))],
@@ -52,10 +60,19 @@ const tabs = computed(() =>
         @change="pick"
       >
         <option v-for="e in p.environments" :key="e.id" :value="e.id">{{ e.name }}</option></select
+      ><Btn
+        v-if="s.can('deployment.create') && env.isProduction && p.services.length > 1"
+        :busy="deployAll.isPending.value"
+        @click="deployAll.mutate()"
+        >Deploy all</Btn
       ><Btn v-if="s.can('service.write')" kind="primary" :to="`/projects/${id}/new`"
         ><Plus class="size-4" />New service</Btn
       >
     </div>
+    <p v-if="p.deploymentsPaused" role="status" class="panel mb-4 p-4 text-warn">
+      New deployments are paused, so nothing here can be deployed. An administrator can turn this off under
+      Administration → Platform Settings → Pause all new deployments.
+    </p>
     <Tabs :tabs="tabs" label="Project" class="mb-6" />
     <component
       :is="TABS[tab][1]"

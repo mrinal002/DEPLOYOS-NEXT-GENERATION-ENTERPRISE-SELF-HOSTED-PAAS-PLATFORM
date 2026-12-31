@@ -85,7 +85,15 @@ const MAX_SUBMODULES = 20,
  * Fetches linked repositories. They are named by the repository's own files, so only its own host is contacted and the
  * token is never sent. One that cannot be fetched is reported, because many projects build without it.
  */
-async function submodules(git: Git, dir: string, signal: AbortSignal, onLine: (l: string) => void, depth: number) {
+async function submodules(
+  git: Git,
+  dir: string,
+  signal: AbortSignal,
+  onLine: (l: string) => void,
+  depth: number,
+  linkedMs: number,
+) {
+  const deadline = Date.now() + linkedMs;
   const file = insideRepo(dir, '.gitmodules');
   if (!file || lstatSync(join(dir, '.gitmodules')).isSymbolicLink() || !lstatSync(file).isFile()) return;
   const o = { cwd: dir, env: gitEnv({ url: git.url, token: null }), signal, timeoutMs: 30000 };
@@ -112,10 +120,20 @@ async function submodules(git: Git, dir: string, signal: AbortSignal, onLine: (l
       from = submoduleUrl(url, git.url);
     if (!target || target !== join(realpathSync(dir), path)) skip('its folder is not a plain folder');
     else if (!from) skip(`${url.replace(/\/\/[^/@]*@/, '//')} is not on the same Git host as this repository`);
+    else if (/(^|\/)(tests?|e2e|docs?|examples?|samples?|fixtures|benchmarks?|test-[\w-]+)(\/|$)/i.test(path))
+      skip('it holds tests, examples or documentation');
+    else if (Date.now() >= deadline) skip('the ones before it took too long');
     else if (depth >= MAX_DEPTH) skip('submodules are nested too deeply');
     else
       try {
-        await checkout({ url: from, branch: '', commitSha, token: null }, target, signal, onLine, depth + 1);
+        await checkout(
+          { url: from, branch: '', commitSha, token: null },
+          target,
+          signal,
+          onLine,
+          depth + 1,
+          deadline - Date.now(),
+        );
         onLine(`Fetched submodule ${path} (${commitSha.slice(0, 7)})`);
       } catch (e) {
         if (signal.aborted) throw e;
@@ -130,10 +148,12 @@ export async function checkout(
   signal: AbortSignal,
   onLine: (l: string) => void,
   depth = 0,
+  /** How long linked repositories may take together. Reading a repository can do without the slow ones. */
+  linkedMs = 300000,
 ): Promise<{ sha: string; author: string; message: string }> {
   await mkdir(dir, { recursive: true });
   const env = gitEnv(git),
-    o = { cwd: dir, env, signal, timeoutMs: 300000 };
+    o = { cwd: dir, env, signal, timeoutMs: depth ? Math.max(1000, linkedMs) : 300000 };
   await must('git', ['init', '--quiet', '--template=', '.'], { ...o, what: 'Could not prepare the checkout' });
   const ref = git.commitSha ?? `refs/heads/${git.branch}`;
   const size = new AbortController();
@@ -155,7 +175,7 @@ export async function checkout(
     ...o,
     what: 'Could not check out the commit',
   });
-  await submodules(git, dir, signal, onLine, depth);
+  await submodules(git, dir, signal, onLine, depth, linkedMs);
   if (directorySize(dir) > config.MAX_REPO_MB * 1048576)
     throw new TaskError(`The repository is larger than ${config.MAX_REPO_MB} MB`);
   const [sha, author, ...message] = (

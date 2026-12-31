@@ -103,6 +103,33 @@ export const AnalyzeRepository = z.object({
   rootDirectory: RepoPath.default(''),
   build: BuildOverrides.default({ builder: 'auto' }),
 });
+export const CreateStack = z.object({
+  organizationId: id,
+  analysisId: id,
+  name,
+  repositoryId: id.optional(),
+  branch: BranchName,
+  /** Values for the variables in the analysis. A variable that is left out keeps its suggested or generated value. */
+  variables: z.record(VariableKey, z.string().max(65536)).default({}),
+  /** The user agreed to everything in the analysis's `confirm`. */
+  accepted: z.boolean().default(false),
+  /** Leaves services out, or changes what they may use. */
+  services: z
+    .array(
+      z.object({
+        name: z.string().max(200),
+        include: z.boolean().default(true),
+        /** Runs this published image instead of building the service, for example when a build needs too much memory. */
+        image: z.string().trim().max(300).optional(),
+        /** Whether it gets an address on the internet. */
+        isPublic: z.boolean().optional(),
+        cpu: z.number().min(0.1).max(32),
+        memoryMb: z.number().int().min(64).max(131072),
+      }),
+    )
+    .max(50)
+    .default([]),
+});
 export const ConnectRepository = z.object({
   organizationId: id,
   connectionId: id,
@@ -165,6 +192,8 @@ export const AttachVolume = z.object({
     ),
 });
 export const ConfirmName = z.object({ confirm: z.string() });
+/** `deleteData` also deletes the project's databases and volumes for good. Without it a project that has any is kept. */
+export const DeleteProject = z.object({ confirm: z.string(), deleteData: z.boolean().default(false) });
 export const CreateServerToken = z.object({ name, roles: z.array(z.enum(['build', 'runtime'])).min(1) });
 export const ServerState = z.object({ draining: z.boolean() });
 export const AlertRuleInput = z.object({

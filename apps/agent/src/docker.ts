@@ -13,7 +13,13 @@ export type Inspect = {
   Id: string;
   Name: string;
   RestartCount: number;
-  State: { Running: boolean; Restarting: boolean; ExitCode: number; OOMKilled: boolean };
+  State: {
+    Running: boolean;
+    Restarting: boolean;
+    ExitCode: number;
+    OOMKilled: boolean;
+    Health?: { Status: string; Log?: { Output: string }[] | null };
+  };
   Config: { Env: string[]; Labels: Record<string, string> };
   HostConfig: { PortBindings: Record<string, { HostPort: string }[] | null> | null };
   NetworkSettings: { Networks: Record<string, { IPAddress: string }> };
@@ -121,9 +127,62 @@ export class Docker {
   imageUser = async (image: string) =>
     (await this.call<{ Config?: { User?: string } }>('GET', `/images/${encodeURIComponent(image)}/json`))?.Config
       ?.User ?? '';
+  /** The command line the image starts with. */
+  imageStart = async (image: string) => {
+    const c = (
+      await this.call<{
+        Config?: { Entrypoint?: string[] | null; Cmd?: string[] | null; Healthcheck?: { Test?: string[] } | null };
+      }>('GET', `/images/${encodeURIComponent(image)}/json`)
+    )?.Config;
+    const test = c?.Healthcheck?.Test ?? [];
+    return {
+      command: [...(c?.Entrypoint ?? []), ...(c?.Cmd ?? [])],
+      checksItself: !!test.length && test[0] !== 'NONE',
+    };
+  };
+  /** Containers in which something was stopped for using too much memory. A restart hides this from `inspect`. */
+  outOfMemory = async (sinceMs: number): Promise<Set<string>> => {
+    const ids = new Set<string>();
+    try {
+      const filters = encodeURIComponent(JSON.stringify({ event: ['oom'] }));
+      const until = Math.ceil(Date.now() / 1000);
+      const res = await this.raw(
+        'GET',
+        `/events?since=${Math.floor(sinceMs / 1000)}&until=${until}&filters=${filters}`,
+      );
+      let text = '';
+      for await (const c of res) text += String(c);
+      if (res.statusCode === 200) for (const m of text.matchAll(/"ID":"([0-9a-f]{64})"/g)) ids.add(m[1]!);
+    } catch {
+      /* the exit code is reported instead */
+    }
+    return ids;
+  };
+  /** The lowest port the image says it listens on. */
+  imagePort = async (image: string) => {
+    const i = await this.call<{ Config?: { ExposedPorts?: Record<string, object> | null } }>(
+      'GET',
+      `/images/${encodeURIComponent(image)}/json`,
+    );
+    const ports = Object.keys(i?.Config?.ExposedPorts ?? {})
+      .filter((k) => k.endsWith('/tcp'))
+      .map((k) => parseInt(k));
+    return ports.length ? Math.min(...ports) : null;
+  };
+  networkSubnet = async (name: string) =>
+    (
+      await this.call<{ IPAM?: { Config?: { Subnet?: string }[] | null } }>(
+        'GET',
+        `/networks/${encodeURIComponent(name)}`,
+      )
+    )?.IPAM?.Config?.find((c) => c.Subnet && !c.Subnet.includes(':'))?.Subnet ?? '';
   ensureVolume = (name: string) =>
     this.call('POST', '/volumes/create', { Name: name, Labels: { 'deployos.managed': 'true' } });
-  removeVolume = (name: string) => this.call('DELETE', `/volumes/${encodeURIComponent(name)}`, undefined, [404]);
+  /** Containers that used the volume may still be stopping, so "in use" is worth another try. */
+  removeVolume = (name: string) =>
+    this.call('DELETE', `/volumes/${encodeURIComponent(name)}`, undefined, [404]).catch((e: Error) => {
+      throw /in use/.test(e.message) ? new TaskError(e.message, true) : e;
+    });
   /** The pull endpoint returns 200 and then reports errors inside the stream, so the body has to be read. */
   async pull(image: string) {
     const i = image.lastIndexOf(':'),

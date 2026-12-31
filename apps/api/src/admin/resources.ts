@@ -1,4 +1,12 @@
-import { AdminLimits, AdminList, AdminLogs, AdminSuspend, ConfirmName, type Out } from '@deployos/contracts';
+import {
+  AdminLimits,
+  AdminList,
+  AdminLogs,
+  AdminSuspend,
+  ConfirmName,
+  DeleteProject,
+  type Out,
+} from '@deployos/contracts';
 import type { BuildStatus, ContainerStatus, DeploymentState, Prisma, ResourceStatus } from '@deployos/database';
 import { Controller, Delete, Get, HttpCode, Param, Post, Put } from '@nestjs/common';
 import { ApiTags } from '@nestjs/swagger';
@@ -165,13 +173,13 @@ export class AdminResourcesController {
   @PlatformAdmin('tenants.manage')
   @HttpCode(204)
   @Post('projects/:id/delete')
-  async deleteProject(@Me() me: Actor, @Param('id') id: string, @ZBody(ConfirmName) b: Out<typeof ConfirmName>) {
+  async deleteProject(@Me() me: Actor, @Param('id') id: string, @ZBody(DeleteProject) b: Out<typeof DeleteProject>) {
     const p = found(
       await this.db.project.findFirst({ where: { id: uuid(id, 'Project'), deletedAt: null } }),
       'Project',
     );
     if (b.confirm !== p.name) throw invalid('Type the project name to confirm');
-    await this.projects.deleteProject(id);
+    await this.projects.deleteProject(id, b.deleteData);
     await this.audit.admin(me, 'project.deleted', 'project', id, { name: p.name }, p.organizationId);
   }
 

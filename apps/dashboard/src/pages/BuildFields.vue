@@ -35,6 +35,7 @@ export const emptyForm = () => ({
   buildCommand: '',
   startCommand: '',
   outputDirectory: '',
+  workspace: '',
   port: '' as string | number,
   healthPath: '',
   healthTimeout: 120,
@@ -76,6 +77,7 @@ export const buildOf = (f: ReturnType<typeof emptyForm>) => ({
       .map((k) => [k, f[k]]),
   ),
   ...(f.port ? { port: Number(f.port) } : {}),
+  ...(f.workspace ? { workspace: f.workspace } : {}),
 });
 export const payload = (f: ReturnType<typeof emptyForm>) => ({
   branch: f.branch,

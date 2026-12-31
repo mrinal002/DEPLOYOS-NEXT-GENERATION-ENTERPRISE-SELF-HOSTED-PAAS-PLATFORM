@@ -1,6 +1,22 @@
 import { DEFAULT_GIT_HOSTS } from '@deployos/security';
 import { z } from 'zod';
 
+/** Docker Hub is always allowed. */
+const DEFAULT_IMAGE_REGISTRIES = [
+  'docker.io',
+  'ghcr.io',
+  'quay.io',
+  'gcr.io',
+  'mcr.microsoft.com',
+  'public.ecr.aws',
+  'registry.gitlab.com',
+  'registry.k8s.io',
+  'docker.elastic.co',
+  'docker.n8n.io',
+  'docker.redpanda.com',
+  'cr.weaviate.io',
+  'lscr.io',
+];
 const optional = z
   .string()
   .optional()
@@ -45,6 +61,7 @@ const Env = z.object({
   EDGE_TLS_ADDRESS: z.string().default('traefik:443'),
   PUBLIC_IP: optional,
   DNS_SERVERS: list,
+  IMAGE_REGISTRIES: list.transform((v) => (v.length ? v : DEFAULT_IMAGE_REGISTRIES)),
   GIT_ALLOWED_HOSTS: list.transform((v) => (v.length ? v : DEFAULT_GIT_HOSTS)),
   REGISTRY_URL: optional,
   SMTP_URL: optional,

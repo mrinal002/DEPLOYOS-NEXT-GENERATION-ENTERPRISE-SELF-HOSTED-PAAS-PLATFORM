@@ -68,6 +68,8 @@ export async function startGithub(dir: string) {
           GIT_PROTOCOL: (req.headers['git-protocol'] as string) ?? '',
         },
       });
+      // git may answer and leave before it has read everything.
+      cgi.stdin.on('error', () => {});
       cgi.stdin.end(body);
       const out: Buffer[] = [];
       cgi.stdout.on('data', (d) => out.push(d));

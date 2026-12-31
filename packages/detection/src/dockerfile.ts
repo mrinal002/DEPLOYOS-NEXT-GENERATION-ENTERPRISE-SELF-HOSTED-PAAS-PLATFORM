@@ -21,15 +21,20 @@ export function renderDockerfile(d: Draft, port: number): string {
   const v = d.runtimeVersion;
   switch (d.base) {
     case 'node': {
-      const cache = { npm: '/root/.npm', pnpm: '/root/.local/share/pnpm/store', yarn: '/usr/local/share/.cache' }[
-        d.packageManager ?? 'npm'
-      ];
+      const cache = {
+        npm: '/root/.npm',
+        pnpm: '/root/.local/share/pnpm/store',
+        yarn: '/usr/local/share/.cache',
+        bun: '/root/.bun/install/cache',
+      }[d.packageManager ?? 'npm'];
       const build = lines(
         `FROM node:${v}-bookworm-slim AS build`,
         'WORKDIR /app',
         'RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates openssl python3 make g++ && rm -rf /var/lib/apt/lists/*',
         'ENV COREPACK_ENABLE_DOWNLOAD_PROMPT=0 NEXT_TELEMETRY_DISABLED=1',
-        d.packageManager !== 'npm' && 'RUN npm install -g corepack@latest && corepack enable',
+        d.packageManager === 'bun'
+          ? 'RUN npm install -g bun@1'
+          : d.packageManager !== 'npm' && 'RUN npm install -g corepack@latest && corepack enable',
         'COPY . .',
         d.installCommand && withEnv(d.installCommand, cache),
         'ENV NODE_ENV=production',
@@ -39,7 +44,7 @@ export function renderDockerfile(d: Draft, port: number): string {
       );
       if (d.extra.serve === 'static')
         return `${build}\n${nginx(port, `COPY --from=build /app/${d.outputDirectory} /usr/share/nginx/html`)}\n`;
-      return `${build}\n${[`FROM node:${v}-bookworm-slim`, 'WORKDIR /app', 'RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates openssl && rm -rf /var/lib/apt/lists/*', d.packageManager !== 'npm' && 'ENV COREPACK_ENABLE_DOWNLOAD_PROMPT=0 COREPACK_HOME=/opt/corepack\nRUN npm install -g corepack@latest && corepack enable && mkdir -p /opt/corepack && chown node:node /opt/corepack', 'COPY --from=build --chown=node:node /app /app', env(port, ' NODE_ENV=production'), 'USER node', start(d.startCommand!)].filter(Boolean).join('\n')}\n`;
+      return `${build}\n${[`FROM node:${v}-bookworm-slim`, 'WORKDIR /app', 'RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates openssl && rm -rf /var/lib/apt/lists/*', d.packageManager === 'bun' ? 'RUN npm install -g bun@1' : d.packageManager !== 'npm' && 'ENV COREPACK_ENABLE_DOWNLOAD_PROMPT=0 COREPACK_HOME=/opt/corepack\nRUN npm install -g corepack@latest && corepack enable && mkdir -p /opt/corepack && chown node:node /opt/corepack', 'COPY --from=build --chown=node:node /app /app', env(port, ' NODE_ENV=production'), 'USER node', start(d.startCommand!)].filter(Boolean).join('\n')}\n`;
     }
     case 'python': {
       const tool =

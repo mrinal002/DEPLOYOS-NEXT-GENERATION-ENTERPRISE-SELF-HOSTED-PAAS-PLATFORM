@@ -290,6 +290,8 @@ model Service {
   rootDirectory  String          @default("")
   build          Json
   healthCheck    Json
+  /// Set for services created from a Compose file. See ServiceStack in the contracts.
+  stack          Json?
   strategy       Strategy        @default(BLUE_GREEN)
   replicas       Int             @default(1)
   cpu            Float           @default(0.5)

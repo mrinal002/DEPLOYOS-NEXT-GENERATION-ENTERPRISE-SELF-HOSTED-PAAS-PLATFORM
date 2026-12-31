@@ -189,12 +189,21 @@ export class Servers {
         if (!['RUNNING', 'CRASHED'].includes(r.status)) continue;
         // A container that only just started may be missing from a report that was already on its way.
         if (!c && now.getTime() - (r.startedAt?.getTime() ?? 0) < 20000) continue;
+        // A job that did its work is meant to stop, and no longer needs its memory.
+        const job = (r.deployment.config as { stack?: { once?: boolean } | null }).stack?.once;
+        if (job && !c?.running && !c?.exitCode) {
+          await tx.container.update({
+            where: { id: r.id },
+            data: { status: 'STOPPED', inRotation: false, stoppedAt: now, lastError: null },
+          });
+          continue;
+        }
         const running = !!c?.running,
           restarted = (c?.restartCount ?? 0) > r.restartCount;
         const reason = !c
           ? 'The container is missing from the server'
           : c.oomKilled
-            ? 'Ran out of memory'
+            ? 'Ran out of memory. Give it more in its settings and deploy again'
             : `Exited with code ${c.exitCode ?? 'unknown'}`;
         const crashed = r.status === 'RUNNING' && (!running || restarted);
         if (crashed || (running && r.status === 'CRASHED') || c?.restartCount !== r.restartCount)

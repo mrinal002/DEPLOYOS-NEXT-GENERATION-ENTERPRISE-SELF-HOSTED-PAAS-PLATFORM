@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { StackReport } from './stack.js';
 
 const command = z
   .string()
@@ -28,6 +29,8 @@ export const BuildOverrides = z
       .regex(/^[0-9]+(\.[0-9]+){0,2}$/)
       .optional(),
     port: z.number().int().min(1).max(65535).optional(),
+    /** The app's folder in a workspace. The whole repository is installed, because its packages use each other. */
+    workspace: RepoPath.optional(),
   })
   .strict();
 export type BuildOverrides = z.infer<typeof BuildOverrides>;
@@ -81,5 +84,7 @@ export const DetectionReport = z.object({
       }),
     )
     .default([]),
+  /** Everything in the repository's Compose files, when they describe more than one service. */
+  stack: StackReport.nullish(),
 });
 export type DetectionReport = z.infer<typeof DetectionReport>;

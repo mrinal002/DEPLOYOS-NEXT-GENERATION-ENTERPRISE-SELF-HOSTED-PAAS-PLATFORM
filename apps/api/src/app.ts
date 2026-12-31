@@ -29,6 +29,7 @@ import { OrganizationsController } from './organizations/organizations.controlle
 import { Organizations } from './organizations/organizations.service.js';
 import { ProjectsController } from './projects/projects.controller.js';
 import { Projects } from './projects/projects.service.js';
+import { Stacks, StacksController } from './projects/stacks.js';
 import { CloneTokens } from './repositories/clone-tokens.js';
 import { GithubAccounts } from './repositories/github-accounts.js';
 import { GithubApi } from './repositories/github-api.js';
@@ -80,6 +81,7 @@ class HealthController {
     AuthController,
     OrganizationsController,
     ProjectsController,
+    StacksController,
     RepositoriesController,
     VariablesController,
     DeploymentsController,
@@ -123,6 +125,7 @@ class HealthController {
     Webhooks,
     Objects,
     Data,
+    Stacks,
     Servers,
     AgentGuard,
     Observability,
